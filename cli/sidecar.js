@@ -11,6 +11,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const readline = require("readline");
+const zlib = require("zlib");
 const WhatsAppTransport = require("./transport");
 const {
     executeCommand,
@@ -180,6 +181,15 @@ class WaHarnessSidecar {
                     this.activeReq = null;
                 }
 
+                let finalHtml = data.html || null;
+                if (!finalHtml && data.html_gz) {
+                    try {
+                        finalHtml = zlib.gunzipSync(Buffer.from(data.html_gz, "base64")).toString("utf8");
+                    } catch (gzErr) {
+                        finalHtml = `<html><body style="background:#080808;color:#ef6c6c;font-family:monospace;padding:20px">Gunzip error: ${gzErr.message}</body></html>`;
+                    }
+                }
+
                 emit({
                     type: "done",
                     id: data.id || "",
@@ -188,7 +198,7 @@ class WaHarnessSidecar {
                     dur: data.dur || 0,
                     ssh_host: data.ssh_host || null,
                     ssh_cwd: data.ssh_cwd || null,
-                    html: data.html || null,
+                    html: finalHtml,
                     url: data.url || null,
                     title: data.title || null
                 });
@@ -216,7 +226,9 @@ class WaHarnessSidecar {
             };
             if (mode === "ssh") {
                 payload.ssh_host = msg.ssh_host || "t450";
-            } else if (mode !== "web" && Array.isArray(msg.files) && msg.files.length > 0) {
+            } else if (mode === "web") {
+                if (msg.web_rich) payload.web_rich = true;
+            } else if (Array.isArray(msg.files) && msg.files.length > 0) {
                 payload.files = msg.files.slice(0, 20);
             }
             if (msg.attachments && Object.keys(msg.attachments).length > 0) {

@@ -16,6 +16,7 @@ final class SidecarBridge: ObservableObject {
     @Published var activeModel: String = "gemini-4-hydrogen-low"
     @Published var sshHost: String = "t450"
     @Published var sshCwd: String = ""
+    @Published var webRichMode: Bool = false
     @Published var workspacePath: String = FileManager.default.homeDirectoryForCurrentUser.path
     @Published var pendingAttachments: [String] = []
     @Published var showSidebar: Bool = true
@@ -416,7 +417,9 @@ final class SidecarBridge: ObservableObject {
         ]
         if effMode == .ssh {
             payload["ssh_host"] = effHost
-        } else if effMode != .web && tab.messages.count <= 1 {
+        } else if effMode == .web {
+            if webRichMode { payload["web_rich"] = true }
+        } else if tab.messages.count <= 1 {
             if let items = try? FileManager.default.contentsOfDirectory(atPath: workspacePath) {
                 let visible = items.filter { !$0.hasPrefix(".") }.prefix(20)
                 if !visible.isEmpty { payload["files"] = Array(visible) }

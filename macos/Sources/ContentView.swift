@@ -176,6 +176,33 @@ struct ContentView: View {
                         if bridge.activeTab.busy {
                             ProgressView().scaleEffect(0.55).frame(width: 14, height: 14)
                         }
+
+                        Button(action: {
+                            bridge.webRichMode.toggle()
+                            if let cur = bridge.activeTab.currentWebPage?.url,
+                               cur.hasPrefix("http://") || cur.hasPrefix("https://") {
+                                bridge.dispatchPrompt(cur, modeOverride: .web)
+                            }
+                        }) {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(bridge.webRichMode ? OpenCodeTheme.warning : OpenCodeTheme.textSubtle)
+                                    .frame(width: 6, height: 6)
+                                Text(bridge.webRichMode ? "Rich HTML" : "Reader")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(bridge.webRichMode ? OpenCodeTheme.warning : OpenCodeTheme.textMuted)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(bridge.webRichMode ? OpenCodeTheme.warning.opacity(0.15) : OpenCodeTheme.bgRaisedHigh)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4)
+                                    .stroke(bridge.webRichMode ? OpenCodeTheme.warning.opacity(0.6) : OpenCodeTheme.border, lineWidth: 1)
+                            )
+                            .cornerRadius(4)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Toggle fast Reader mode vs Rich Full HTML+CSS (gzipped over tunnel)")
                     }
                     .padding(.horizontal, 14)
                     .frame(height: 30)
