@@ -215,7 +215,7 @@ function estimateSessionTokens(tab) {
     return Math.max(0, Math.round(chars / 4));
 }
 
-function buildTabBarLine({ tabs, activeTabIdx, width, theme: T, spinnerChar = "⠋", toast = null }) {
+function buildTabBarLine({ tabs, activeTabIdx, width, theme: T, spinnerChar = "⠋", toast = null, hitboxes = null }) {
     const usableW = Math.max(20, width - 1);
     const rightBadge = toast
         ? `${T.bgRaised}${T.primary} ● ${clipPlain(toast, 30)} ${RESET}`
@@ -228,8 +228,14 @@ function buildTabBarLine({ tabs, activeTabIdx, width, theme: T, spinnerChar = "�
         Math.min(26, Math.floor((maxTabsArea - 3) / Math.max(1, tabs.length)))
     );
 
+    if (hitboxes) {
+        hitboxes.tabs = [];
+        hitboxes.addBtns = [];
+    }
+
     let strip = "";
     let used = 0;
+    const showClose = tabs.length > 1;
     for (let i = 0; i < tabs.length; i++) {
         const tab = tabs[i];
         const isActive = i === activeTabIdx;
@@ -240,13 +246,20 @@ function buildTabBarLine({ tabs, activeTabIdx, width, theme: T, spinnerChar = "�
                 : isActive
                     ? `${T.primary}${i + 1}`
                     : `${T.subtle}${i + 1}`;
-        const labelSpace = Math.max(4, perTabW - 5);
+        const labelSpace = Math.max(4, perTabW - (showClose ? 7 : 5));
         const title = clipPlain(tab.title || "New session", labelSpace);
         const bg = isActive ? T.bgRaisedHigh : T.bgRaised;
         const fg = isActive ? `${T.text}${BOLD}` : T.muted;
-        const seg = `${bg} ${indicator}${bg} ${fg}${title}${bg} ${RESET}${T.bgRaised}${T.subtle}│${RESET}`;
+        const closeGlyph = showClose ? `${bg} ${T.subtle}×` : "";
+        const seg = `${bg} ${indicator}${bg} ${fg}${title}${closeGlyph}${bg} ${RESET}${T.bgRaised}${T.subtle}│${RESET}`;
         const segW = visibleLen(seg);
         if (used + segW > maxTabsArea) break;
+        if (hitboxes) {
+            const x1 = used + 1;
+            const x2 = used + segW - 1;
+            const closeX = showClose ? (used + segW - 3) : -1;
+            hitboxes.tabs.push({ idx: i, x1, x2, closeX });
+        }
         strip += seg;
         used += segW;
     }
@@ -254,11 +267,18 @@ function buildTabBarLine({ tabs, activeTabIdx, width, theme: T, spinnerChar = "�
     // Add "+" button right after tabs
     const addBtn = `${T.bgRaised}${T.muted} + ${RESET}`;
     if (used + 3 <= maxTabsArea) {
+        if (hitboxes) {
+            hitboxes.addBtns.push({ x1: used + 1, x2: used + 3 });
+        }
         strip += addBtn;
         used += 3;
     }
 
     const gap = Math.max(0, usableW - used - rightW);
+    if (hitboxes && !toast) {
+        const rx1 = used + gap + 1;
+        hitboxes.addBtns.push({ x1: rx1, x2: rx1 + rightW - 1 });
+    }
     return fitAnsi(`${strip}${T.bgRaised}${" ".repeat(gap)}${RESET}${rightBadge}`, usableW);
 }
 

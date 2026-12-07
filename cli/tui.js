@@ -22,7 +22,7 @@ const {
     buildSidebarLines
 } = require("./layout");
 
-const APP_VERSION = "1.2.8";
+const APP_VERSION = "1.2.9";
 const CONFIG_DIR = path.join(os.homedir(), ".waharness");
 const CONFIG_PATH = path.join(CONFIG_DIR, "config.json");
 
@@ -198,6 +198,16 @@ class WaHarnessTUI {
         this.tabs = [this.createTab()];
         this.activeTabIdx = 0;
         this.inFlightTabIdx = -1;
+        this.hitboxes = {
+            tabs: [],
+            addBtns: [],
+            metaRow: -1,
+            modeBtn: null,
+            modelBtn: null,
+            paletteBtn: null,
+            sidebarBtn: null,
+            modalBounds: null
+        };
 
         this.inputBuffer = "";
         this.cursorPos = 0;
@@ -349,9 +359,9 @@ class WaHarnessTUI {
     }
 
     async start() {
-        process.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+        process.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H");
         process.on("exit", () => {
-            process.stdout.write("\x1b[?25h\x1b[?1049l");
+            process.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l");
         });
 
         this.setupRawInput();
@@ -399,7 +409,7 @@ class WaHarnessTUI {
         if (this.spinnerTimer) clearInterval(this.spinnerTimer);
         if (this.pollTimer) clearInterval(this.pollTimer);
         if (this.streamTimer) clearInterval(this.streamTimer);
-        process.stdout.write("\x1b[?25h\x1b[?1049l");
+        process.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l");
         process.exit(0);
     }
 
@@ -411,6 +421,110 @@ class WaHarnessTUI {
         );
     }
 
+    async handleMouseEvent(btn, x, y, isRelease) {
+        if (isRelease) return;
+
+        // Scroll wheel up (64) / down (65)
+        if (btn === 64) {
+            if (this.modal) {
+                await this.handleModalKey("", { name: "up" });
+            } else {
+                this.scrollOffset += 3;
+                this.render();
+            }
+            return;
+        }
+        if (btn === 65) {
+            if (this.modal) {
+                await this.handleModalKey("", { name: "down" });
+            } else {
+                this.scrollOffset = Math.max(0, this.scrollOffset - 3);
+                this.render();
+            }
+            return;
+        }
+
+        // Modal click handling (click outside closes; click inside list selects)
+        if (this.modal && btn === 0) {
+            const b = this.hitboxes.modalBounds;
+            if (b && (x < b.x1 || x > b.x2 || y < b.y1 || y > b.y2)) {
+                if (this.modal.type === "theme" && this.modal.prevTheme) {
+                    this.themeName = this.modal.prevTheme;
+                }
+                this.modal = null;
+                this.render();
+                return;
+            }
+            if (b && b.listStartRow && y >= b.listStartRow && y < b.listStartRow + b.listVisibleCount) {
+                const clickedRel = y - b.listStartRow;
+                this.modal.selectedIdx = (b.listStartIdx || 0) + clickedRel;
+                await this.handleModalKey("", { name: "return" });
+                return;
+            }
+            return;
+        }
+
+        // Row 1: Top Session Tab Bar
+        if (y === 1) {
+            for (const t of this.hitboxes.tabs || []) {
+                if (x >= t.x1 && x <= t.x2) {
+                    if (btn === 1 || (btn === 0 && t.closeX > 0 && Math.abs(x - t.closeX) <= 1)) {
+                        this.activeTabIdx = t.idx;
+                        this.closeCurrentTab();
+                    } else if (btn === 0) {
+                        this.switchTab(t.idx, true);
+                    }
+                    return;
+                }
+            }
+            if (btn === 0) {
+                for (const a of this.hitboxes.addBtns || []) {
+                    if (x >= a.x1 && x <= a.x2) {
+                        this.openNewTab();
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        if (btn !== 0) return;
+
+        // Composer Meta Bar (mode / model / ctrl+p commands)
+        if (y === this.hitboxes.metaRow) {
+            const mBtn = this.hitboxes.modeBtn;
+            const modBtn = this.hitboxes.modelBtn;
+            const palBtn = this.hitboxes.paletteBtn;
+            if (mBtn && x >= mBtn.x1 && x <= mBtn.x2) {
+                const modes = ["build", "plan", "ssh"];
+                this.mode = modes[(modes.indexOf(this.mode) + 1) % modes.length];
+                this.showToast(`Switched mode to ${this.mode === "ssh" ? `SSH [${this.sshHost}]` : this.mode.toUpperCase()}`);
+                return;
+            }
+            if (modBtn && x >= modBtn.x1 && x <= modBtn.x2) {
+                if (this.mode === "ssh") {
+                    this.showToast(`SSH host: ${this.sshHost} (${this.sshCwd || "~"}) — /host t450 | t470 | mac`, 4000);
+                } else {
+                    this.openModelModal();
+                }
+                return;
+            }
+            if (palBtn && x >= palBtn.x1 && x <= palBtn.x2) {
+                this.openCommandPaletteModal();
+                return;
+            }
+        }
+
+        // Bottom Footer Bar (sidebar toggle)
+        if (y === this.rows && this.hitboxes.sidebarBtn) {
+            const sb = this.hitboxes.sidebarBtn;
+            if (x >= sb.x1 && x <= sb.x2) {
+                this.toggleSidebar();
+                return;
+            }
+        }
+    }
+
     setupRawInput() {
         readline.emitKeypressEvents(process.stdin);
         if (process.stdin.isTTY) {
@@ -418,7 +532,23 @@ class WaHarnessTUI {
         }
         process.stdin.resume();
 
+        // Parse SGR 1006 mouse events (\x1b[<btn;x;yM or m)
+        process.stdin.on("data", (chunk) => {
+            const s = chunk.toString("utf8");
+            if (!s.includes("\x1b[<")) return;
+            const re = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g;
+            let m;
+            while ((m = re.exec(s)) !== null) {
+                const btn = parseInt(m[1], 10);
+                const x = parseInt(m[2], 10);
+                const y = parseInt(m[3], 10);
+                const isRelease = m[4] === "m";
+                this.handleMouseEvent(btn, x, y, isRelease);
+            }
+        });
+
         process.stdin.on("keypress", async (str, key = {}) => {
+            if (key.sequence && key.sequence.startsWith("\x1b[<")) return;
             // Global Ctrl+C
             if (key.ctrl && key.name === "c") {
                 if (this.modal) {
@@ -1623,13 +1753,26 @@ class WaHarnessTUI {
             }
         }
 
+        const bgCard = T.bgRaised || "";
+        const padCard = (content) => `${bgCard}${padVisible(content, innerW, bgCard)}${RESET}`;
+
         lines.push(
-            `${borderCol}╭${"─".repeat(boxWidth - 2)}╮${RESET}`,
-            `${borderCol}│${RESET} ${padVisible(inputLine, innerW)} ${borderCol}│${RESET}`,
-            `${borderCol}│${RESET} ${" ".repeat(innerW)} ${borderCol}│${RESET}`,
-            `${borderCol}│${RESET} ${padVisible(metaLine, innerW)} ${borderCol}│${RESET}`,
-            `${borderCol}╰${"─".repeat(boxWidth - 2)}╯${RESET}`
+            `${borderCol}${bgCard}╭${"─".repeat(boxWidth - 2)}╮${RESET}`,
+            `${borderCol}${bgCard}│${RESET}${bgCard} ${padCard(inputLine)}${bgCard} ${borderCol}│${RESET}`,
+            `${borderCol}${bgCard}│${RESET}${bgCard} ${" ".repeat(innerW)} ${borderCol}│${RESET}`,
+            `${borderCol}${bgCard}│${RESET}${bgCard} ${padCard(metaLine)}${bgCard} ${borderCol}│${RESET}`,
+            `${borderCol}${bgCard}╰${"─".repeat(boxWidth - 2)}╯${RESET}`
         );
+        this._lastComposerMeta = {
+            boxWidth,
+            innerW,
+            modeLen: visibleLen(modeTitle),
+            modelStart: visibleLen(modeTitle) + 3,
+            modelLen: this.mode === "ssh"
+                ? visibleLen(clipPlain(this.sshCwd || "~", 28))
+                : visibleLen(this.activeModel),
+            paletteLen: visibleLen("ctrl+p commands")
+        };
         return lines;
     }
 
@@ -1640,15 +1783,19 @@ class WaHarnessTUI {
 
         for (const m of this.messages) {
             if (m.role === "user") {
+                // OpenCode UserMessage card: bgRaised surface + OpenCode mode color left bar (┃)
                 const bar = m.mode === "ssh" ? T.success : (m.mode === "plan" ? T.info : T.primary);
-                lines.push(`${bar}┃${RESET}`);
-                for (const wLine of wrapText(m.text, textWidth)) {
-                    lines.push(`${bar}┃${RESET}  ${T.text}${BOLD}${wLine}${RESET}`);
+                const bg = T.bgRaised || "";
+                const cardW = Math.max(20, colWidth - 3);
+                const cardRow = (inner) => `${bar}${bg}┃${RESET}${bg}  ${padVisible(inner, cardW - 3, bg)}${RESET}`;
+                lines.push(cardRow(""));
+                for (const wLine of wrapText(m.text, Math.max(16, cardW - 5))) {
+                    lines.push(cardRow(`${bg}${T.text}${BOLD}${wLine}`));
                 }
                 if (m.attachments && m.attachments.length > 0) {
-                    lines.push(`${bar}┃${RESET}  ${T.info}@ ${m.attachments.join("  @")}${RESET}`);
+                    lines.push(cardRow(`${bg}${T.info}@ ${m.attachments.join("  @")}`));
                 }
-                lines.push(`${bar}┃${RESET}`);
+                lines.push(cardRow(""));
                 lines.push("");
             } else if (m.role === "tool") {
                 const icon = m.ok ? `${T.success}✓${RESET}` : `${T.error}✗${RESET}`;
@@ -1832,7 +1979,8 @@ class WaHarnessTUI {
             width: W,
             theme: T,
             spinnerChar,
-            toast: this.toast
+            toast: this.toast,
+            hitboxes: this.hitboxes
         });
 
         const isHome = this.messages.length === 0 && !this.inFlight;
@@ -1870,6 +2018,15 @@ class WaHarnessTUI {
             const startRow = Math.max(2, Math.floor((H - 2 - block.length) / 2) + 1);
             for (let i = 0; i < block.length && startRow + i < H - 1; i++) {
                 screen[startRow + i] = block[i];
+            }
+            if (!(this.qrLines && this.qrLines.length > 0) && this._lastComposerMeta) {
+                const cm = this._lastComposerMeta;
+                const metaRowIdx = startRow + LOGO_LINES.length + 1 + promptBox.length - 2;
+                const boxLeftCol = Math.max(0, Math.floor((W - boxWidth) / 2)) + 1;
+                this.hitboxes.metaRow = metaRowIdx + 1;
+                this.hitboxes.modeBtn = { x1: boxLeftCol + 2, x2: boxLeftCol + 2 + cm.modeLen };
+                this.hitboxes.modelBtn = { x1: boxLeftCol + 2 + cm.modelStart, x2: boxLeftCol + 2 + cm.modelStart + cm.modelLen };
+                this.hitboxes.paletteBtn = { x1: boxLeftCol + cm.boxWidth - 2 - cm.paletteLen, x2: boxLeftCol + cm.boxWidth - 2 };
             }
         } else {
             // 2. SESSION / CHAT ROUTE (OpenCode session/index.tsx + session-frame.tsx)
@@ -1916,6 +2073,15 @@ class WaHarnessTUI {
                     leftRows[promptOffset + i] = leftPad + promptBox[i];
                 }
             }
+            const metaRowIdx = bodyStartRow + promptOffset + promptBox.length - 2;
+            const boxLeftCol = leftPad.length + 1;
+            if (this._lastComposerMeta) {
+                const cm = this._lastComposerMeta;
+                this.hitboxes.metaRow = metaRowIdx + 1;
+                this.hitboxes.modeBtn = { x1: boxLeftCol + 2, x2: boxLeftCol + 2 + cm.modeLen };
+                this.hitboxes.modelBtn = { x1: boxLeftCol + 2 + cm.modelStart, x2: boxLeftCol + 2 + cm.modelStart + cm.modelLen };
+                this.hitboxes.paletteBtn = { x1: boxLeftCol + cm.boxWidth - 2 - cm.paletteLen, x2: boxLeftCol + cm.boxWidth - 2 };
+            }
 
             // Optional 42-col right sidebar (chat title, context tokens, modified files, context files)
             const sidebarRows = showSidebar
@@ -1947,6 +2113,12 @@ class WaHarnessTUI {
             : `${T.warning || T.primary}◌${RESET} ${T.muted}connecting...${RESET}`;
         const sidebarHint = !isHome ? ` ${T.subtle}·${RESET} ${T.muted}ctrl+b sidebar${RESET}` : "";
         const footLeft = `  ${T.muted}${shortPath(this.cwd)}${RESET}${sidebarHint}`;
+        if (!isHome) {
+            const cwdEnd = 2 + visibleLen(shortPath(this.cwd)) + 3;
+            this.hitboxes.sidebarBtn = { x1: cwdEnd, x2: cwdEnd + 15 };
+        } else {
+            this.hitboxes.sidebarBtn = null;
+        }
         const verTag = this.updateAvailable
             ? `${T.primary}v${APP_VERSION} -> v${this.updateAvailable} (/update)${RESET}`
             : `${T.muted}v${APP_VERSION}${RESET}`;
@@ -1955,20 +2127,40 @@ class WaHarnessTUI {
         screen[H - 1] = fitAnsi(footLeft + " ".repeat(footGap) + footRight, W - 1);
 
         // 4. CENTERED FLOATING MODAL POPUP OVERLAY
+        this.hitboxes.modalBounds = null;
         if (this.modal) {
             const modalObj = this.buildModalBox();
             if (modalObj) {
                 const mTop = Math.max(1, Math.floor((H - modalObj.lines.length) / 2));
+                const mLeft = Math.max(1, Math.floor((W - modalObj.width) / 2) + 1);
+                this.hitboxes.modalBounds = {
+                    x1: mLeft,
+                    x2: mLeft + modalObj.width - 1,
+                    y1: mTop + 1,
+                    y2: mTop + modalObj.lines.length,
+                    listStartRow: this.modal.type !== "info" ? (mTop + 5) : 0,
+                    listVisibleCount: Math.max(0, modalObj.lines.length - 6),
+                    listStartIdx: 0
+                };
                 for (let i = 0; i < modalObj.lines.length && mTop + i < H - 1; i++) {
                     screen[mTop + i] = centerLine(modalObj.lines[i], modalObj.width);
                 }
             }
         }
 
-        // Atomic absolute-row flush (never emits trailing newline on row H so terminal never scrolls)
+        // Atomic absolute-row flush with full-dark OpenCode canvas background (T.bgBase)
+        const baseBg = T.bgBase || "";
         let buf = "";
         for (let r = 0; r < H; r++) {
-            buf += `\x1b[${r + 1};1H\x1b[2K${screen[r]}`;
+            const rawLine = screen[r] || "";
+            if (baseBg) {
+                const vLen = visibleLen(rawLine);
+                const trail = Math.max(0, W - 1 - vLen);
+                const painted = `${baseBg}${rawLine.split(RESET).join(RESET + baseBg)}${baseBg}${" ".repeat(trail)}${RESET}`;
+                buf += `\x1b[${r + 1};1H${painted}`;
+            } else {
+                buf += `\x1b[${r + 1};1H\x1b[2K${rawLine}`;
+            }
         }
         process.stdout.write(buf);
     }
