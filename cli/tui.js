@@ -22,7 +22,7 @@ const {
     buildSidebarLines
 } = require("./layout");
 
-const APP_VERSION = "1.2.7";
+const APP_VERSION = "1.2.8";
 const CONFIG_DIR = path.join(os.homedir(), ".waharness");
 const CONFIG_PATH = path.join(CONFIG_DIR, "config.json");
 
@@ -1365,12 +1365,17 @@ class WaHarnessTUI {
             prompt: userPrompt,
             cwd: this.cwd,
             model: effectiveMode === "ssh" ? `ssh:${effectiveHost}` : this.activeModel,
-            mode: effectiveMode,
-            ssh_host: effectiveMode === "ssh" ? effectiveHost : undefined,
-            files: effectiveMode === "ssh" ? [] : this.getTopLevelFiles(),
-            attachments,
-            ts: Math.floor(Date.now() / 1000)
+            mode: effectiveMode
         };
+        if (effectiveMode === "ssh") {
+            this.activeReq.ssh_host = effectiveHost;
+        } else if (tab.messages.length <= 1) {
+            const visibleFiles = this.getTopLevelFiles().filter((f) => !f.startsWith(".")).slice(0, 20);
+            if (visibleFiles.length > 0) this.activeReq.files = visibleFiles;
+        }
+        if (Object.keys(attachments).length > 0) {
+            this.activeReq.attachments = attachments;
+        }
 
         this.startPollWatchdog();
 
