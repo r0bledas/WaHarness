@@ -22,7 +22,7 @@ const {
     buildSidebarLines
 } = require("./layout");
 
-const APP_VERSION = "1.2.5";
+const APP_VERSION = "1.2.6";
 const CONFIG_DIR = path.join(os.homedir(), ".waharness");
 const CONFIG_PATH = path.join(CONFIG_DIR, "config.json");
 
@@ -137,7 +137,9 @@ const MODEL_CATALOG = [
 
 const SLASH_COMMANDS = [
     { cmd: "/models", title: "Switch model", desc: "Open 29-model selector popup" },
-    { cmd: "/mode", title: "Toggle Build / Plan", desc: "Switch Build (read/write) <-> Plan (read-only)" },
+    { cmd: "/mode", title: "Cycle Build / Plan / SSH", desc: "Switch Build <-> Plan <-> SSH terminal mode" },
+    { cmd: "/ssh", title: "Toggle SSH mode or run cmd", desc: "Usage: /ssh (toggle) or /ssh [t450|t470|user@ip] <cmd>" },
+    { cmd: "/host", title: "Switch SSH target host", desc: "Usage: /host t450 | t470 | mac | user@ip" },
     { cmd: "/sidebar", title: "Toggle right sidebar", desc: "Show/hide context & files sidebar (Ctrl+B)" },
     { cmd: "/tab", title: "Manage session tabs", desc: "Usage: /tab new | close | next | prev" },
     { cmd: "/rename", title: "Rename chat tab", desc: "Usage: /rename <title>" },
@@ -184,7 +186,9 @@ class WaHarnessTUI {
         const saved = loadUserConfig();
         this.cwd = process.cwd();
         this.activeModel = saved.model || "gemini-4-argon-medium";
-        this.mode = "build"; // "build" | "plan"
+        this.mode = "build"; // "build" | "plan" | "ssh"
+        this.sshHost = saved.sshHost || "t450";
+        this.sshCwd = "";
         this.themeName = (saved.theme && THEMES[saved.theme]) ? saved.theme : "opencode";
         this.sidebarMode = saved.sidebarMode || "auto"; // "auto" | "show" | "hide"
         this.updateAvailable = null;
@@ -498,8 +502,10 @@ class WaHarnessTUI {
                     this.render();
                     return;
                 }
-                this.mode = this.mode === "build" ? "plan" : "build";
-                this.showToast(`Switched mode to ${this.mode.toUpperCase()}`);
+                const modes = ["build", "plan", "ssh"];
+                this.mode = modes[(modes.indexOf(this.mode) + 1) % modes.length];
+                const modeNote = this.mode === "ssh" ? `SSH [${this.sshHost}]` : this.mode.toUpperCase();
+                this.showToast(`Switched mode to ${modeNote}`);
                 return;
             }
 
@@ -649,8 +655,12 @@ class WaHarnessTUI {
                 }
 
                 if (submitted.startsWith("/")) {
-                    await this.handleSlashCommand(submitted);
-                    return;
+                    const firstTok = submitted.split(/\s+/)[0];
+                    const isUnixPathInSsh = this.mode === "ssh" && firstTok.split("/").length > 2;
+                    if (!isUnixPathInSsh) {
+                        await this.handleSlashCommand(submitted);
+                        return;
+                    }
                 }
 
                 await this.dispatchPrompt(submitted);
@@ -1055,10 +1065,47 @@ class WaHarnessTUI {
                     this.mode = "plan";
                 } else if (action === "/build" || arg.toLowerCase() === "build") {
                     this.mode = "build";
+                } else if (arg.toLowerCase() === "ssh") {
+                    this.mode = "ssh";
                 } else {
-                    this.mode = this.mode === "build" ? "plan" : "build";
+                    const modes = ["build", "plan", "ssh"];
+                    this.mode = modes[(modes.indexOf(this.mode) + 1) % modes.length];
                 }
-                this.showToast(`Switched mode to ${this.mode.toUpperCase()}`);
+                this.showToast(`Switched mode to ${this.mode === "ssh" ? `SSH [${this.sshHost}]` : this.mode.toUpperCase()}`);
+                break;
+
+            case "/ssh":
+                if (!arg) {
+                    this.mode = this.mode === "ssh" ? "build" : "ssh";
+                    this.showToast(
+                        this.mode === "ssh"
+                            ? `SSH mode ON [${this.sshHost}] — type commands directly (/host to switch)`
+                            : "Switched mode back to BUILD"
+                    );
+                } else {
+                    const sshParts = arg.split(/\s+/);
+                    let targetHost = this.sshHost;
+                    let sshCmd = arg;
+                    if (
+                        sshParts.length > 1 &&
+                        (["t450", "t470", "mac"].includes(sshParts[0].toLowerCase()) || sshParts[0].includes("@"))
+                    ) {
+                        targetHost = sshParts[0];
+                        sshCmd = arg.slice(sshParts[0].length).trim();
+                    }
+                    await this.dispatchPrompt(sshCmd, { mode: "ssh", sshHost: targetHost });
+                }
+                break;
+
+            case "/host":
+            case "/hosts":
+                if (!arg) {
+                    this.showToast(`SSH host: ${this.sshHost} (${this.sshCwd || "~"}) — /host t450 | t470 | mac | user@ip`, 4500);
+                } else {
+                    this.sshHost = arg.trim();
+                    this.sshCwd = "";
+                    this.showToast(`SSH target set to ${this.sshHost}`);
+                }
                 break;
 
             case "/sidebar":
@@ -1125,7 +1172,7 @@ class WaHarnessTUI {
                     `Tunnel     : ${this.transport.connected ? "Connected (Zero-Rate WhatsApp)" : "Reconnecting..."}`,
                     `Target JID : ${this.transport.targetChat || "self-chat"} (!WAH_ isolated)`,
                     `Model      : ${this.activeModel}`,
-                    `Mode       : ${this.mode.toUpperCase()} (${this.mode === "plan" ? "Read-only" : "Read/Write"})`,
+                    `Mode       : ${this.mode.toUpperCase()} (${this.mode === "ssh" ? `Tunnel SSH -> ${this.sshHost} ${this.sshCwd || "~"}` : (this.mode === "plan" ? "Read-only" : "Read/Write")})`,
                     `Theme      : ${this.T.name}`,
                     `Workspace  : ${this.cwd}`,
                     `Auth Path  : ${this.transport.authDir}`,
@@ -1142,7 +1189,9 @@ class WaHarnessTUI {
                     "/models        : Open centered 29-model selector popup",
                     "/theme         : Open live OpenCode v2 theme switcher popup",
                     "/rename <name> : Rename the current session tab",
-                    "Tab            : Toggle Build <-> Plan mode (or complete /cmd)",
+                    "Tab            : Cycle Build -> Plan -> SSH mode (or complete /cmd)",
+                    "/ssh [cmd]     : Toggle Tunnel SSH mode or run one-shot cmd on T450/T470",
+                    "/host <target> : Switch SSH target (t450, t470, mac, user@ip)",
                     "!<command>     : Execute local shell command (!git status)",
                     "@<filepath>    : Attach local file into prompt (@app.js)",
                     "/cd <dir>      : Switch active directory & isolated session",
@@ -1241,8 +1290,10 @@ class WaHarnessTUI {
         return this.transport.connected;
     }
 
-    async dispatchPrompt(userPrompt) {
-        const attachments = this.resolveInlineMentions(userPrompt);
+    async dispatchPrompt(userPrompt, overrideOpts = null) {
+        const effectiveMode = (overrideOpts && overrideOpts.mode) || this.mode;
+        const effectiveHost = (overrideOpts && overrideOpts.sshHost) || this.sshHost;
+        const attachments = effectiveMode === "ssh" ? {} : this.resolveInlineMentions(userPrompt);
         const tab = this.activeTab;
         if (tab.title === "New session" && userPrompt.trim()) {
             tab.title = clipPlain(userPrompt.trim().replace(/\s+/g, " "), 32);
@@ -1252,15 +1303,19 @@ class WaHarnessTUI {
         }
         tab.messages.push({
             role: "user",
-            text: userPrompt,
-            mode: this.mode,
+            text: effectiveMode === "ssh" ? `[${effectiveHost}] $ ${userPrompt}` : userPrompt,
+            mode: effectiveMode,
             attachments: Object.keys(attachments)
         });
 
         this.inFlight = true;
         this.inFlightTabIdx = this.activeTabIdx;
         tab.busy = true;
-        this.startSpinner(`Thinking (${this.activeModel})...`);
+        this.startSpinner(
+            effectiveMode === "ssh"
+                ? `SSH [${effectiveHost}] running...`
+                : `Thinking (${this.activeModel})...`
+        );
 
         if (!(await this.waitForConnection(8000))) {
             this.stopSpinner();
@@ -1279,9 +1334,10 @@ class WaHarnessTUI {
             id: reqId,
             prompt: userPrompt,
             cwd: this.cwd,
-            model: this.activeModel,
-            mode: this.mode,
-            files: this.getTopLevelFiles(),
+            model: effectiveMode === "ssh" ? `ssh:${effectiveHost}` : this.activeModel,
+            mode: effectiveMode,
+            ssh_host: effectiveMode === "ssh" ? effectiveHost : undefined,
+            files: effectiveMode === "ssh" ? [] : this.getTopLevelFiles(),
             attachments,
             ts: Math.floor(Date.now() / 1000)
         };
@@ -1430,6 +1486,9 @@ class WaHarnessTUI {
                 this.stopSpinner();
                 this.activeReq = null;
 
+                if (data.ssh_host) this.sshHost = data.ssh_host;
+                if (data.ssh_cwd) this.sshCwd = data.ssh_cwd;
+
                 this.pseudoStreamAssistantMessage(
                     data.text || "(Done)",
                     data.model || this.activeModel,
@@ -1458,9 +1517,11 @@ class WaHarnessTUI {
     buildPromptBoxLines(boxWidth) {
         const T = this.T;
         const innerW = boxWidth - 4;
-        const borderCol = this.mode === "plan" ? T.info : T.primary;
-        const modeTitle = this.mode === "plan" ? "Plan" : "Build";
-        const placeholder = PLACEHOLDERS[this.placeholderIdx % PLACEHOLDERS.length];
+        const borderCol = this.mode === "ssh" ? T.success : (this.mode === "plan" ? T.info : T.primary);
+        const modeTitle = this.mode === "ssh" ? `SSH [${this.sshHost}]` : (this.mode === "plan" ? "Plan" : "Build");
+        const placeholder = this.mode === "ssh"
+            ? `Run on ${this.sshHost} (${this.sshCwd || "~"}) — /host to switch, Tab to cycle mode`
+            : PLACEHOLDERS[this.placeholderIdx % PLACEHOLDERS.length];
 
         let inputLine;
         if (this.inputBuffer.length > 0) {
