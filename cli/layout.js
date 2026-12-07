@@ -290,7 +290,8 @@ function buildSidebarLines({
     lines.push(row(`${bg}${T.text}${BOLD}Context${RESET}`));
     lines.push(row(`${bg}${T.muted}${tokens.toLocaleString()} tokens (~${pct}%)${RESET}`));
     lines.push(row(`${bg}${T.muted}${tab.messages.length} events · ${tab.toolCount || 0} tools${RESET}`));
-    lines.push(row(`${bg}${T.muted}${clipPlain(activeModel, innerW - 8)} · ${mode === "plan" ? `${T.info}Plan` : `${T.primary}Build`}${RESET}`));
+    const modeBadge = mode === "ssh" ? `${T.success}SSH` : (mode === "plan" ? `${T.info}Plan` : `${T.primary}Build`);
+    lines.push(row(`${bg}${T.muted}${clipPlain(activeModel, innerW - 8)} · ${modeBadge}${RESET}`));
     lines.push(row(""));
 
     // Modified Files section

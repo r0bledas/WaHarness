@@ -22,7 +22,7 @@ const {
     buildSidebarLines
 } = require("./layout");
 
-const APP_VERSION = "1.2.6";
+const APP_VERSION = "1.2.7";
 const CONFIG_DIR = path.join(os.homedir(), ".waharness");
 const CONFIG_PATH = path.join(CONFIG_DIR, "config.json");
 
@@ -140,6 +140,7 @@ const SLASH_COMMANDS = [
     { cmd: "/mode", title: "Cycle Build / Plan / SSH", desc: "Switch Build <-> Plan <-> SSH terminal mode" },
     { cmd: "/ssh", title: "Toggle SSH mode or run cmd", desc: "Usage: /ssh (toggle) or /ssh [t450|t470|user@ip] <cmd>" },
     { cmd: "/host", title: "Switch SSH target host", desc: "Usage: /host t450 | t470 | mac | user@ip" },
+    { cmd: "/btw", title: "Isolated side question", desc: "Ask a quick question mid-task or in SSH mode without losing context" },
     { cmd: "/sidebar", title: "Toggle right sidebar", desc: "Show/hide context & files sidebar (Ctrl+B)" },
     { cmd: "/tab", title: "Manage session tabs", desc: "Usage: /tab new | close | next | prev" },
     { cmd: "/rename", title: "Rename chat tab", desc: "Usage: /rename <title>" },
@@ -1108,6 +1109,33 @@ class WaHarnessTUI {
                 }
                 break;
 
+            case "/btw": {
+                const btwId = "btw_" + Math.random().toString(36).substring(2, 8);
+                const q = arg || "?";
+                this.activeTab.messages.push({
+                    role: "user",
+                    text: `/btw ${q}`,
+                    mode: "plan",
+                    attachments: []
+                });
+                this.showToast("Asking /btw in background...");
+                this.render();
+                try {
+                    if (await this.waitForConnection(5000)) {
+                        await this.transport.sendMessage(
+                            "!WAH_CMD:" + JSON.stringify({ cmd: "btw", id: btwId, question: q, cwd: this.cwd })
+                        );
+                    } else {
+                        this.activeTab.messages.push({ role: "system", text: "✗ Tunnel offline for /btw." });
+                        this.render();
+                    }
+                } catch (e) {
+                    this.activeTab.messages.push({ role: "system", text: `✗ /btw failed: ${e.message}` });
+                    this.render();
+                }
+                break;
+            }
+
             case "/sidebar":
                 if (arg.toLowerCase() === "auto") {
                     this.sidebarMode = "auto";
@@ -1171,7 +1199,9 @@ class WaHarnessTUI {
                 this.openInfoModal("Session Status", [
                     `Tunnel     : ${this.transport.connected ? "Connected (Zero-Rate WhatsApp)" : "Reconnecting..."}`,
                     `Target JID : ${this.transport.targetChat || "self-chat"} (!WAH_ isolated)`,
-                    `Model      : ${this.activeModel}`,
+                    this.mode === "ssh"
+                        ? `SSH Target : ${this.sshHost} (${this.sshCwd || "~"})`
+                        : `Model      : ${this.activeModel}`,
                     `Mode       : ${this.mode.toUpperCase()} (${this.mode === "ssh" ? `Tunnel SSH -> ${this.sshHost} ${this.sshCwd || "~"}` : (this.mode === "plan" ? "Read-only" : "Read/Write")})`,
                     `Theme      : ${this.T.name}`,
                     `Workspace  : ${this.cwd}`,
@@ -1472,15 +1502,27 @@ class WaHarnessTUI {
         }
 
         if (text.startsWith("!WAH_DONE:")) {
-            const targetTab = this.tabs[this.inFlightTabIdx] || this.activeTab;
-            targetTab.busy = false;
-            if (this.inFlightTabIdx !== -1 && this.inFlightTabIdx !== this.activeTabIdx) {
-                targetTab.unread = true;
-            }
             try {
                 const data = JSON.parse(text.substring("!WAH_DONE:".length).trim());
                 if (data.id && this.completedIds.has(data.id)) return;
                 if (data.id) this.completedIds.add(data.id);
+
+                if (data.btw) {
+                    this.activeTab.messages.push({
+                        role: "assistant",
+                        text: `💡 [btw]\n${data.text || "(Done)"}`,
+                        model: "btw",
+                        dur: data.dur || 0
+                    });
+                    this.render();
+                    return;
+                }
+
+                const targetTab = this.tabs[this.inFlightTabIdx] || this.activeTab;
+                targetTab.busy = false;
+                if (this.inFlightTabIdx !== -1 && this.inFlightTabIdx !== this.activeTabIdx) {
+                    targetTab.unread = true;
+                }
 
                 this.clearPollTimer();
                 this.stopSpinner();
@@ -1495,6 +1537,8 @@ class WaHarnessTUI {
                     data.dur || 0
                 );
             } catch (e) {
+                const targetTab = this.tabs[this.inFlightTabIdx] || this.activeTab;
+                targetTab.busy = false;
                 this.clearPollTimer();
                 this.stopSpinner();
                 this.activeReq = null;
@@ -1546,7 +1590,9 @@ class WaHarnessTUI {
 
         const modelObj = MODEL_CATALOG.find((m) => m.id === this.activeModel);
         const providerName = modelObj ? modelObj.provider : "T450";
-        const metaLeft = `${borderCol}${BOLD}${modeTitle}${RESET} ${T.muted}·${RESET} ${T.text}${this.activeModel}${RESET} ${T.muted}· ${providerName}${RESET}`;
+        const metaLeft = this.mode === "ssh"
+            ? `${borderCol}${BOLD}${modeTitle}${RESET} ${T.muted}·${RESET} ${T.text}${clipPlain(this.sshCwd || "~", 28)}${RESET} ${T.muted}· Tunnel SSH${RESET}`
+            : `${borderCol}${BOLD}${modeTitle}${RESET} ${T.muted}·${RESET} ${T.text}${this.activeModel}${RESET} ${T.muted}· ${providerName}${RESET}`;
         const metaRight = `${T.muted}tab${RESET} ${T.subtle}mode${RESET}  ${T.muted}ctrl+p${RESET} ${T.subtle}commands${RESET}`;
         const gap = Math.max(1, innerW - visibleLen(metaLeft) - visibleLen(metaRight));
         const metaLine = visibleLen(metaLeft) + visibleLen(metaRight) + 1 <= innerW
@@ -1589,7 +1635,7 @@ class WaHarnessTUI {
 
         for (const m of this.messages) {
             if (m.role === "user") {
-                const bar = m.mode === "plan" ? T.info : T.primary;
+                const bar = m.mode === "ssh" ? T.success : (m.mode === "plan" ? T.info : T.primary);
                 lines.push(`${bar}┃${RESET}`);
                 for (const wLine of wrapText(m.text, textWidth)) {
                     lines.push(`${bar}┃${RESET}  ${T.text}${BOLD}${wLine}${RESET}`);
@@ -1873,7 +1919,7 @@ class WaHarnessTUI {
                       width: sidebarW,
                       height: bodyHeight,
                       theme: T,
-                      activeModel: this.activeModel,
+                      activeModel: this.mode === "ssh" ? `ssh:${this.sshHost}` : this.activeModel,
                       mode: this.mode,
                       connected: this.transport.connected,
                       shortCwd: shortPath(this.cwd)
