@@ -17,6 +17,8 @@ final class SidecarBridge: ObservableObject {
     @Published var sshHost: String = "t450"
     @Published var sshCwd: String = ""
     @Published var webRichMode: Bool = false
+    @Published var progressFraction: Double? = nil
+    @Published var progressLabel: String = ""
     @Published var workspacePath: String = FileManager.default.homeDirectoryForCurrentUser.path
     @Published var pendingAttachments: [String] = []
     @Published var showSidebar: Bool = true
@@ -206,12 +208,20 @@ final class SidecarBridge: ObservableObject {
                 tab.modifiedFiles[detail] = (prev.added + (ev.added ?? 0), prev.removed + (ev.removed ?? 0))
             }
 
+        case "progress":
+            let rec = Double(ev.received ?? 0)
+            let tot = Double(max(1, ev.total ?? 1))
+            self.progressFraction = min(1.0, max(0.05, rec / tot))
+            self.progressLabel = ev.label ?? "Loading..."
+
         case "done":
             let tab = tabs.first(where: { $0.id == inFlightTabID }) ?? activeTab
             tab.busy = false
             if tab.id != activeTabID { tab.unread = true }
             self.inFlight = false
             self.inFlightTabID = nil
+            self.progressFraction = nil
+            self.progressLabel = ""
             if let h = ev.ssh_host, !h.isEmpty { self.sshHost = h }
             if let c = ev.ssh_cwd, !c.isEmpty { self.sshCwd = c }
             if let pageHtml = ev.html, !pageHtml.isEmpty {
@@ -259,6 +269,8 @@ final class SidecarBridge: ObservableObject {
             }
             self.inFlight = false
             self.inFlightTabID = nil
+            self.progressFraction = nil
+            self.progressLabel = ""
             activeTab.messages.append(ChatMessage(
                 role: .system,
                 text: "Error: \(ev.message ?? "Unknown error")"
@@ -432,6 +444,35 @@ final class SidecarBridge: ObservableObject {
         sendJSON(payload)
     }
 
+    func interactWebElement(url: String, payload: WebInteractPayload) {
+        let tab = activeTab
+        let reqId = String(UUID().uuidString.prefix(8)).lowercased()
+        tab.busy = true
+        self.inFlight = true
+        self.inFlightTabID = tab.id
+        self.progressFraction = 0.15
+        self.progressLabel = payload.action == "submit" ? "Submitting form..." : "Clicking element..."
+
+        var msg: [String: Any] = [
+            "type": "prompt",
+            "id": reqId,
+            "prompt": url,
+            "cwd": workspacePath,
+            "model": "web",
+            "mode": "web",
+            "web_rich": webRichMode,
+            "web_interact": [
+                "url": url,
+                "action": payload.action,
+                "selector": payload.selector,
+                "text": payload.text,
+                "form_inputs": payload.formInputs
+            ]
+        ]
+        objectWillChange.send()
+        sendJSON(msg)
+    }
+
     func cancelActiveTurn() {
         sendJSON(["type": "cancel"])
         if let tab = tabs.first(where: { $0.id == inFlightTabID }) {
@@ -439,6 +480,8 @@ final class SidecarBridge: ObservableObject {
         }
         inFlight = false
         inFlightTabID = nil
+        progressFraction = nil
+        progressLabel = ""
     }
 
     func resetWorkspaceSession() {

@@ -101,6 +101,12 @@ class WaHarnessSidecar {
                     entry.parts[chunk.idx] = chunk.data || "";
                     entry.received++;
                 }
+                emit({
+                    type: "progress",
+                    received: entry.received,
+                    total: entry.total,
+                    label: `Receiving ${entry.received}/${entry.total} chunks`
+                });
                 if (entry.received >= entry.total) {
                     this.chunkBuffers.delete(key);
                     const full = entry.prefix + entry.parts.join("");
@@ -228,6 +234,9 @@ class WaHarnessSidecar {
                 payload.ssh_host = msg.ssh_host || "t450";
             } else if (mode === "web") {
                 if (msg.web_rich) payload.web_rich = true;
+                if (msg.web_interact && typeof msg.web_interact === "object") {
+                    payload.web_interact = msg.web_interact;
+                }
             } else if (Array.isArray(msg.files) && msg.files.length > 0) {
                 payload.files = msg.files.slice(0, 20);
             }
@@ -364,6 +373,50 @@ class WaHarnessSidecar {
         });
 
         this.transport.on("message", (msg) => this.handleInbound(msg));
+
+        this.transport.on("file_start", ({ caption }) => {
+            let kb = "";
+            try {
+                const meta = JSON.parse(caption.substring("!WAH_FILE:".length).trim());
+                if (meta.bytes) kb = ` (${Math.max(1, Math.round(meta.bytes / 1024))} KB)`;
+            } catch (_) {}
+            emit({ type: "progress", received: 1, total: 2, label: `Downloading page${kb}...` });
+        });
+
+        this.transport.on("file", ({ caption, buffer }) => {
+            try {
+                const meta = JSON.parse(caption.substring("!WAH_FILE:".length).trim());
+                if (meta.id && this.completedIds.has(meta.id)) return;
+                if (meta.id) this.completedIds.add(meta.id);
+                if (this.activeReq && meta.id === this.activeReq.id) {
+                    this.clearPollTimer();
+                    this.activeReq = null;
+                }
+                let htmlStr = "";
+                try {
+                    htmlStr = zlib.gunzipSync(buffer).toString("utf8");
+                } catch (_) {
+                    htmlStr = buffer.toString("utf8");
+                }
+                emit({ type: "progress", received: 2, total: 2, label: "Rendering..." });
+                emit({
+                    type: "done",
+                    id: meta.id || "",
+                    text: meta.title || "",
+                    model: meta.model || "web",
+                    dur: meta.dur || 0,
+                    html: htmlStr,
+                    url: meta.url || null,
+                    title: meta.title || null
+                });
+            } catch (e) {
+                emit({ type: "error", message: `File decode error: ${e.message}` });
+            }
+        });
+
+        this.transport.on("file_error", ({ error }) => {
+            emit({ type: "error", message: `File download error: ${error}` });
+        });
 
         const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
         rl.on("line", (line) => {

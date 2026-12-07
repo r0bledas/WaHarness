@@ -210,12 +210,42 @@ struct ContentView: View {
 
                     Divider().background(OpenCodeTheme.borderSubtle)
 
+                    if let frac = bridge.progressFraction {
+                        VStack(spacing: 2) {
+                            ProgressView(value: frac, total: 1.0)
+                                .progressViewStyle(.linear)
+                                .tint(OpenCodeTheme.warning)
+                            if !bridge.progressLabel.isEmpty {
+                                HStack {
+                                    Text(bridge.progressLabel)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundColor(OpenCodeTheme.textMuted)
+                                    Spacer()
+                                    Text("\(Int(frac * 100))%")
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(OpenCodeTheme.warning)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.bottom, 3)
+                            }
+                        }
+                        .background(OpenCodeTheme.bgRaised)
+                    } else if bridge.activeTab.busy {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .tint(OpenCodeTheme.primary)
+                            .background(OpenCodeTheme.bgRaised)
+                    }
+
                     if let page = bridge.activeTab.currentWebPage {
                         WebEngineView(
                             html: page.html,
                             baseURLString: page.url,
                             onNavigate: { clickedUrl in
                                 bridge.dispatchPrompt(clickedUrl, modeOverride: .web)
+                            },
+                            onInteract: { interactPayload in
+                                bridge.interactWebElement(url: page.url, payload: interactPayload)
                             }
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)

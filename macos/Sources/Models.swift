@@ -163,6 +163,9 @@ struct SidecarEvent: Decodable {
     let html: String?
     let url: String?
     let title: String?
+    let received: Int?
+    let total: Int?
+    let label: String?
     let message: String?
     let cmd: String?
     let code: Int?

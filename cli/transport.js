@@ -59,7 +59,7 @@ console.error = (...args) => {
     _origError.apply(console, args);
 };
 
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require("@whiskeysockets/baileys");
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage } = require("@whiskeysockets/baileys");
 const path = require("path");
 const os = require("os");
 const fs = require("fs");
@@ -169,6 +169,28 @@ class WhatsAppTransport extends EventEmitter {
             for (const msg of (m.messages || [])) {
                 if (!msg || !msg.message) continue;
                 const from = msg.key.remoteJid;
+                const docMsg = msg.message.documentMessage || msg.message.documentWithCaptionMessage?.message?.documentMessage;
+                const docCaption = (docMsg?.caption || "").trim();
+                if (docMsg && docCaption.startsWith("!WAH_FILE:")) {
+                    if (
+                        isAuthorizedSender({
+                            remoteJid: from,
+                            targetChat: this.targetChat,
+                            allowedJids: this.allowedJids,
+                            fromMe: Boolean(msg.key?.fromMe)
+                        })
+                    ) {
+                        this.emit("file_start", { caption: docCaption });
+                        try {
+                            const buf = await downloadMediaMessage(msg, "buffer", {});
+                            this.emit("file", { from, caption: docCaption, buffer: buf, raw: msg });
+                        } catch (dlErr) {
+                            this.emit("file_error", { caption: docCaption, error: dlErr.message });
+                        }
+                    }
+                    continue;
+                }
+
                 const text = (
                     msg.message.conversation ||
                     msg.message.extendedTextMessage?.text ||
