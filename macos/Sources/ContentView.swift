@@ -143,10 +143,74 @@ struct ContentView: View {
         .background(OpenCodeTheme.bgRaised)
     }
 
-    // MARK: - Chat Stream
+    // MARK: - Chat / Web Stream
     private var chatArea: some View {
         Group {
-            if bridge.activeTab.messages.isEmpty && !bridge.activeTab.busy {
+            if bridge.mode == .web {
+                VStack(spacing: 0) {
+                    // Compact Browser Navigation Bar
+                    HStack(spacing: 8) {
+                        Button(action: { bridge.webBack() }) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(bridge.activeTab.webHistoryIndex > 0 ? OpenCodeTheme.text : OpenCodeTheme.textSubtle)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(bridge.activeTab.webHistoryIndex <= 0)
+
+                        Button(action: { bridge.webForward() }) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(bridge.activeTab.webHistoryIndex + 1 < bridge.activeTab.webHistory.count ? OpenCodeTheme.text : OpenCodeTheme.textSubtle)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(bridge.activeTab.webHistoryIndex + 1 >= bridge.activeTab.webHistory.count)
+
+                        Text(bridge.activeTab.currentWebPage?.url ?? "Zero-Rate Web Search · enter query or URL below")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundColor(OpenCodeTheme.textMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        if bridge.activeTab.busy {
+                            ProgressView().scaleEffect(0.55).frame(width: 14, height: 14)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 30)
+                    .background(OpenCodeTheme.bgRaised)
+
+                    Divider().background(OpenCodeTheme.borderSubtle)
+
+                    if let page = bridge.activeTab.currentWebPage {
+                        WebEngineView(
+                            html: page.html,
+                            baseURLString: page.url,
+                            onNavigate: { clickedUrl in
+                                bridge.dispatchPrompt(clickedUrl, modeOverride: .web)
+                            }
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        VStack(spacing: 12) {
+                            Spacer()
+                            Image(systemName: "globe")
+                                .font(.system(size: 32))
+                                .foregroundColor(OpenCodeTheme.warning)
+                            Text("Zero-Rate Web Engine (Agent-less)")
+                                .font(.system(size: 16, weight: .bold, design: .monospaced))
+                                .foregroundColor(OpenCodeTheme.text)
+                            Text("Search DuckDuckGo or open any URL via your T450's home Wi-Fi.\nZero LLM cost · Click any link to browse.")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundColor(OpenCodeTheme.textMuted)
+                                .multilineTextAlignment(.center)
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+            } else if bridge.activeTab.messages.isEmpty && !bridge.activeTab.busy {
                 VStack(spacing: 14) {
                     Spacer()
                     Text("WAHARNESS")
@@ -258,9 +322,11 @@ struct ContentView: View {
 
             HStack(alignment: .center, spacing: 8) {
                 TextField(
-                    bridge.mode == .ssh
-                        ? "Run command on \(bridge.sshHost) (\(bridge.sshCwd.isEmpty ? "~" : bridge.sshCwd))..."
-                        : "Ask anything... (/btw, /ssh, !local, or drop files)",
+                    bridge.mode == .web
+                        ? "Search the web or enter a URL (e.g. swiftui docs or example.com)..."
+                        : (bridge.mode == .ssh
+                            ? "Run command on \(bridge.sshHost) (\(bridge.sshCwd.isEmpty ? "~" : bridge.sshCwd))..."
+                            : "Ask anything... (/btw, /ssh, /web, !local, or drop files)"),
                     text: $inputText
                 )
                 .textFieldStyle(.plain)
@@ -306,7 +372,11 @@ struct ContentView: View {
                 Text("·")
                     .foregroundColor(OpenCodeTheme.textSubtle)
 
-                if bridge.mode == .ssh {
+                if bridge.mode == .web {
+                    Text("Agent-less Web Engine · T450 Home Wi-Fi")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(OpenCodeTheme.textMuted)
+                } else if bridge.mode == .ssh {
                     // SSH Host selector (hides LLM model name!)
                     Menu {
                         ForEach(SSH_HOST_PRESETS, id: \.id) { preset in

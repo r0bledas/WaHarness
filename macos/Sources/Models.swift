@@ -5,6 +5,7 @@ enum AppMode: String, CaseIterable, Identifiable {
     case build
     case plan
     case ssh
+    case web
 
     var id: String { rawValue }
 
@@ -13,6 +14,7 @@ enum AppMode: String, CaseIterable, Identifiable {
         case .build: return "Build"
         case .plan: return "Plan"
         case .ssh: return "SSH"
+        case .web: return "Web"
         }
     }
 
@@ -21,6 +23,7 @@ enum AppMode: String, CaseIterable, Identifiable {
         case .build: return OpenCodeTheme.primary
         case .plan: return OpenCodeTheme.info
         case .ssh: return OpenCodeTheme.success
+        case .web: return OpenCodeTheme.warning
         }
     }
 
@@ -28,7 +31,8 @@ enum AppMode: String, CaseIterable, Identifiable {
         switch self {
         case .build: return .plan
         case .plan: return .ssh
-        case .ssh: return .build
+        case .ssh: return .web
+        case .web: return .build
         }
     }
 }
@@ -70,6 +74,13 @@ struct ModifiedFileStat: Identifiable {
     var removed: Int
 }
 
+struct WebPageSnapshot: Identifiable {
+    let id = UUID()
+    let url: String
+    let title: String
+    let html: String
+}
+
 final class SessionTab: ObservableObject, Identifiable {
     let id = UUID()
     @Published var title: String
@@ -79,6 +90,13 @@ final class SessionTab: ObservableObject, Identifiable {
     @Published var toolCount: Int = 0
     @Published var modifiedFiles: [String: (added: Int, removed: Int)] = [:]
     @Published var contextFiles: Set<String> = []
+    @Published var webHistory: [WebPageSnapshot] = []
+    @Published var webHistoryIndex: Int = -1
+
+    var currentWebPage: WebPageSnapshot? {
+        guard webHistoryIndex >= 0, webHistoryIndex < webHistory.count else { return nil }
+        return webHistory[webHistoryIndex]
+    }
 
     init(title: String = "New session") {
         self.title = title
@@ -142,6 +160,9 @@ struct SidecarEvent: Decodable {
     let model: String?
     let ssh_host: String?
     let ssh_cwd: String?
+    let html: String?
+    let url: String?
+    let title: String?
     let message: String?
     let cmd: String?
     let code: Int?

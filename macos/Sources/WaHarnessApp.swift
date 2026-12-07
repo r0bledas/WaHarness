@@ -8,13 +8,13 @@ struct WaHarnessApp: App {
     var body: some Scene {
         WindowGroup("WaHarness") {
             ContentView(bridge: bridge)
-                .frame(minWidth: 780, minHeight: 540)
+                .frame(minWidth: 460, minHeight: 360)
                 .preferredColorScheme(.dark)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     bridge.stopSidecar()
                 }
         }
-        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1020, height: 700)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Session Tab") {

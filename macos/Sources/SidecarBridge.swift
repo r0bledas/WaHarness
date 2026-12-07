@@ -213,13 +213,28 @@ final class SidecarBridge: ObservableObject {
             self.inFlightTabID = nil
             if let h = ev.ssh_host, !h.isEmpty { self.sshHost = h }
             if let c = ev.ssh_cwd, !c.isEmpty { self.sshCwd = c }
-            tab.messages.append(ChatMessage(
-                role: .assistant,
-                text: ev.text ?? "(Done)",
-                mode: (ev.ssh_host != nil) ? .ssh : self.mode,
-                model: ev.model ?? self.activeModel,
-                duration: ev.dur ?? 0
-            ))
+            if let pageHtml = ev.html, !pageHtml.isEmpty {
+                let snap = WebPageSnapshot(
+                    url: ev.url ?? "https://duckduckgo.com",
+                    title: ev.title ?? "Web",
+                    html: pageHtml
+                )
+                if tab.webHistoryIndex < tab.webHistory.count - 1 {
+                    tab.webHistory = Array(tab.webHistory.prefix(tab.webHistoryIndex + 1))
+                }
+                tab.webHistory.append(snap)
+                tab.webHistoryIndex = tab.webHistory.count - 1
+                tab.title = String(snap.title.prefix(26))
+                self.mode = .web
+            } else {
+                tab.messages.append(ChatMessage(
+                    role: .assistant,
+                    text: ev.text ?? "(Done)",
+                    mode: (ev.ssh_host != nil) ? .ssh : self.mode,
+                    model: ev.model ?? self.activeModel,
+                    duration: ev.dur ?? 0
+                ))
+            }
 
         case "btw_done":
             activeTab.messages.append(ChatMessage(
@@ -313,6 +328,19 @@ final class SidecarBridge: ObservableObject {
             return
         }
 
+        if trimmed.lowercased().hasPrefix("/web ") {
+            let q = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            if !q.isEmpty {
+                dispatchPrompt(q, modeOverride: .web)
+            }
+            return
+        }
+
+        if trimmed.lowercased() == "/web" {
+            mode = (mode == .web) ? .build : .web
+            return
+        }
+
         if trimmed.lowercased() == "/new" {
             resetWorkspaceSession()
             return
@@ -363,13 +391,15 @@ final class SidecarBridge: ObservableObject {
         }
         pendingAttachments.removeAll()
 
-        let displayPrompt = (effMode == .ssh) ? "[\(effHost)] $ \(prompt)" : prompt
-        tab.messages.append(ChatMessage(
-            role: .user,
-            text: displayPrompt,
-            mode: effMode,
-            attachments: attachNames
-        ))
+        if effMode != .web {
+            let displayPrompt = (effMode == .ssh) ? "[\(effHost)] $ \(prompt)" : prompt
+            tab.messages.append(ChatMessage(
+                role: .user,
+                text: displayPrompt,
+                mode: effMode,
+                attachments: attachNames
+            ))
+        }
 
         let reqId = String(UUID().uuidString.prefix(8)).lowercased()
         tab.busy = true
@@ -381,12 +411,12 @@ final class SidecarBridge: ObservableObject {
             "id": reqId,
             "prompt": prompt,
             "cwd": workspacePath,
-            "model": effMode == .ssh ? "ssh:\(effHost)" : activeModel,
+            "model": effMode == .web ? "web" : (effMode == .ssh ? "ssh:\(effHost)" : activeModel),
             "mode": effMode.rawValue
         ]
         if effMode == .ssh {
             payload["ssh_host"] = effHost
-        } else if tab.messages.count <= 1 {
+        } else if effMode != .web && tab.messages.count <= 1 {
             if let items = try? FileManager.default.contentsOfDirectory(atPath: workspacePath) {
                 let visible = items.filter { !$0.hasPrefix(".") }.prefix(20)
                 if !visible.isEmpty { payload["files"] = Array(visible) }
@@ -432,6 +462,22 @@ final class SidecarBridge: ObservableObject {
         if activeTabID == id {
             let nextIdx = max(0, min(idx, tabs.count - 1))
             activeTabID = tabs[nextIdx].id
+        }
+    }
+
+    func webBack() {
+        let tab = activeTab
+        if tab.webHistoryIndex > 0 {
+            tab.webHistoryIndex -= 1
+            objectWillChange.send()
+        }
+    }
+
+    func webForward() {
+        let tab = activeTab
+        if tab.webHistoryIndex + 1 < tab.webHistory.count {
+            tab.webHistoryIndex += 1
+            objectWillChange.send()
         }
     }
 

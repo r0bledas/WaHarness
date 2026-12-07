@@ -187,7 +187,10 @@ class WaHarnessSidecar {
                     model: data.model || "",
                     dur: data.dur || 0,
                     ssh_host: data.ssh_host || null,
-                    ssh_cwd: data.ssh_cwd || null
+                    ssh_cwd: data.ssh_cwd || null,
+                    html: data.html || null,
+                    url: data.url || null,
+                    title: data.title || null
                 });
             } catch (e) {
                 emit({ type: "error", message: `Parse DONE error: ${e.message}` });
@@ -208,12 +211,12 @@ class WaHarnessSidecar {
                 id: reqId,
                 prompt: msg.prompt || "",
                 cwd,
-                model: mode === "ssh" ? `ssh:${msg.ssh_host || "t450"}` : (msg.model || "gemini-4-hydrogen-low"),
+                model: mode === "web" ? "web" : (mode === "ssh" ? `ssh:${msg.ssh_host || "t450"}` : (msg.model || "gemini-4-hydrogen-low")),
                 mode
             };
             if (mode === "ssh") {
                 payload.ssh_host = msg.ssh_host || "t450";
-            } else if (Array.isArray(msg.files) && msg.files.length > 0) {
+            } else if (mode !== "web" && Array.isArray(msg.files) && msg.files.length > 0) {
                 payload.files = msg.files.slice(0, 20);
             }
             if (msg.attachments && Object.keys(msg.attachments).length > 0) {
