@@ -22,7 +22,7 @@ const {
     buildSidebarLines
 } = require("./layout");
 
-const APP_VERSION = "1.2.4";
+const APP_VERSION = "1.2.5";
 const CONFIG_DIR = path.join(os.homedir(), ".waharness");
 const CONFIG_PATH = path.join(CONFIG_DIR, "config.json");
 
@@ -1865,6 +1865,29 @@ class WaHarnessTUI {
 if (process.argv.includes("--version") || process.argv.includes("-v")) {
     console.log(`waharness ${APP_VERSION}`);
     process.exit(0);
+}
+
+if (
+    process.argv.includes("--reset-auth") ||
+    process.argv.includes("--clear-keys") ||
+    process.argv.includes("--logout")
+) {
+    const fs = require("fs");
+    const authDir = path.join(CONFIG_DIR, "auth_info");
+    try {
+        if (fs.existsSync(authDir)) {
+            fs.rmSync(authDir, { recursive: true, force: true });
+            console.log(`Cleared WaHarness auth keys at ${authDir}`);
+        } else {
+            console.log(`No auth keys found at ${authDir}`);
+        }
+    } catch (e) {
+        console.error(`Failed to clear auth keys: ${e.message}`);
+        process.exit(1);
+    }
+    if (process.argv.includes("--only") || process.argv.includes("--exit")) {
+        process.exit(0);
+    }
 }
 
 const app = new WaHarnessTUI();
