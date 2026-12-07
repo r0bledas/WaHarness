@@ -1,2 +1,6 @@
 #!/usr/bin/env node
-require('../tui.js');
+if (process.argv.includes("--sidecar")) {
+    require('../sidecar.js');
+} else {
+    require('../tui.js');
+}

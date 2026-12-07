@@ -1,0 +1,448 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+@MainActor
+final class SidecarBridge: ObservableObject {
+    @Published var connected: Bool = false
+    @Published var targetJid: String = "self-chat"
+    @Published var sidecarVersion: String = ""
+    @Published var qrString: String? = nil
+    @Published var statusNote: String? = nil
+
+    @Published var tabs: [SessionTab] = [SessionTab()]
+    @Published var activeTabID: UUID
+    @Published var mode: AppMode = .build
+    @Published var activeModel: String = "gemini-4-hydrogen-low"
+    @Published var sshHost: String = "t450"
+    @Published var sshCwd: String = ""
+    @Published var workspacePath: String = FileManager.default.homeDirectoryForCurrentUser.path
+    @Published var pendingAttachments: [String] = []
+    @Published var showSidebar: Bool = true
+    @Published var inFlight: Bool = false
+
+    private var process: Process?
+    private var stdinPipe: Pipe?
+    private var stdoutPipe: Pipe?
+    private var stderrPipe: Pipe?
+    private var inFlightTabID: UUID?
+    private var lineBuffer = Data()
+    private var isStopping = false
+
+    init() {
+        let initial = SessionTab()
+        self.tabs = [initial]
+        self.activeTabID = initial.id
+        loadSavedModel()
+        startSidecar()
+    }
+
+    var activeTab: SessionTab {
+        tabs.first(where: { $0.id == activeTabID }) ?? tabs[0]
+    }
+
+    private func loadSavedModel() {
+        let cfgPath = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".waharness/config.json")
+        if let data = try? Data(contentsOf: cfgPath),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let savedModel = obj["model"] as? String, !savedModel.isEmpty {
+            self.activeModel = savedModel
+        }
+    }
+
+    private func resolveNodeExecutable() -> String? {
+        let candidates = [
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node",
+            "/usr/bin/node"
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+        return nil
+    }
+
+    private func resolveSidecarScript() -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "/opt/homebrew/opt/waharness/libexec/cli/sidecar.js",
+            "/usr/local/opt/waharness/libexec/cli/sidecar.js",
+            Bundle.main.bundlePath + "/Contents/Resources/sidecar.js",
+            home + "/WaHarness/cli/sidecar.js"
+        ]
+        for path in candidates where FileManager.default.fileExists(atPath: path) {
+            return path
+        }
+        return nil
+    }
+
+    func startSidecar() {
+        stopSidecar()
+        isStopping = false
+
+        guard let nodePath = resolveNodeExecutable() else {
+            statusNote = "Node.js not found (/opt/homebrew/bin/node)."
+            return
+        }
+        guard let scriptPath = resolveSidecarScript() else {
+            statusNote = "sidecar.js not found in /opt/homebrew/opt/waharness/libexec/cli/"
+            return
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: nodePath)
+        proc.arguments = [scriptPath]
+
+        var env = ProcessInfo.processInfo.environment
+        let brewBin = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        env["PATH"] = brewBin + ":" + (env["PATH"] ?? "")
+        proc.environment = env
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        self.process = proc
+        self.stdinPipe = inPipe
+        self.stdoutPipe = outPipe
+        self.stderrPipe = errPipe
+
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { return }
+            Task { @MainActor [weak self] in
+                self?.consumeStdout(chunk)
+            }
+        }
+
+        proc.terminationHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.connected = false
+                if !self.isStopping {
+                    self.statusNote = "Sidecar stopped. Reconnecting in 2s..."
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    if !self.isStopping {
+                        self.startSidecar()
+                    }
+                }
+            }
+        }
+
+        do {
+            try proc.run()
+            statusNote = "Connecting via ~/.waharness/auth_info..."
+        } catch {
+            statusNote = "Failed to launch sidecar: \(error.localizedDescription)"
+        }
+    }
+
+    func stopSidecar() {
+        isStopping = true
+        stdoutPipe?.fileHandleForReading.readabilityHandler = nil
+        if let proc = process, proc.isRunning {
+            proc.terminate()
+        }
+        process = nil
+        stdinPipe = nil
+        stdoutPipe = nil
+        stderrPipe = nil
+    }
+
+    private func consumeStdout(_ data: Data) {
+        lineBuffer.append(data)
+        while let newlineIdx = lineBuffer.firstIndex(of: 0x0A) {
+            let lineData = lineBuffer.subdata(in: 0..<newlineIdx)
+            lineBuffer.removeSubrange(0...newlineIdx)
+            guard !lineData.isEmpty else { continue }
+            if let ev = try? JSONDecoder().decode(SidecarEvent.self, from: lineData) {
+                handleEvent(ev)
+            }
+        }
+    }
+
+    private func handleEvent(_ ev: SidecarEvent) {
+        switch ev.type {
+        case "status":
+            self.connected = ev.connected ?? false
+            if let jid = ev.jid, !jid.isEmpty { self.targetJid = jid }
+            if let v = ev.version, !v.isEmpty { self.sidecarVersion = v }
+            if self.connected {
+                self.qrString = nil
+                self.statusNote = nil
+            } else if ev.loggedOut == true {
+                self.statusNote = "WhatsApp session logged out. Click Reset Keys to re-pair."
+            } else if let note = ev.note {
+                self.statusNote = note
+            }
+
+        case "qr":
+            self.qrString = ev.qr
+            self.connected = false
+            self.statusNote = "Scan QR in WhatsApp -> Linked Devices"
+
+        case "tool":
+            let tab = tabs.first(where: { $0.id == inFlightTabID }) ?? activeTab
+            tab.toolCount += 1
+            let diffs = (ev.diffPreview ?? []).map { DiffLine(type: $0.type ?? "ctx", text: $0.text ?? "") }
+            tab.messages.append(ChatMessage(
+                role: .tool,
+                text: "",
+                toolAction: ev.action ?? "tool",
+                toolDetail: ev.detail ?? "",
+                toolOk: ev.ok ?? true,
+                added: ev.added ?? 0,
+                removed: ev.removed ?? 0,
+                diffPreview: diffs
+            ))
+            if let detail = ev.detail, !detail.isEmpty,
+               (ev.action == "write_file" || ev.action == "edit_file"), (ev.ok ?? true) {
+                let prev = tab.modifiedFiles[detail] ?? (0, 0)
+                tab.modifiedFiles[detail] = (prev.added + (ev.added ?? 0), prev.removed + (ev.removed ?? 0))
+            }
+
+        case "done":
+            let tab = tabs.first(where: { $0.id == inFlightTabID }) ?? activeTab
+            tab.busy = false
+            if tab.id != activeTabID { tab.unread = true }
+            self.inFlight = false
+            self.inFlightTabID = nil
+            if let h = ev.ssh_host, !h.isEmpty { self.sshHost = h }
+            if let c = ev.ssh_cwd, !c.isEmpty { self.sshCwd = c }
+            tab.messages.append(ChatMessage(
+                role: .assistant,
+                text: ev.text ?? "(Done)",
+                mode: (ev.ssh_host != nil) ? .ssh : self.mode,
+                model: ev.model ?? self.activeModel,
+                duration: ev.dur ?? 0
+            ))
+
+        case "btw_done":
+            activeTab.messages.append(ChatMessage(
+                role: .btw,
+                text: ev.text ?? "(Done)",
+                model: "btw",
+                duration: ev.dur ?? 0
+            ))
+
+        case "local_shell_done":
+            let combined = [ev.out, ev.err].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+            let header = "$ \(ev.cmd ?? "") (exit \(ev.code ?? 0), \(String(format: "%.2f", ev.dur ?? 0))s)"
+            activeTab.messages.append(ChatMessage(
+                role: .system,
+                text: combined.isEmpty ? header : "\(header)\n\(combined)"
+            ))
+
+        case "error":
+            if let tab = tabs.first(where: { $0.id == inFlightTabID }) {
+                tab.busy = false
+            }
+            self.inFlight = false
+            self.inFlightTabID = nil
+            activeTab.messages.append(ChatMessage(
+                role: .system,
+                text: "Error: \(ev.message ?? "Unknown error")"
+            ))
+
+        default:
+            break
+        }
+        objectWillChange.send()
+    }
+
+    private func sendJSON(_ dict: [String: Any]) {
+        guard let pipe = stdinPipe,
+              let data = try? JSONSerialization.data(withJSONObject: dict) else { return }
+        var payload = data
+        payload.append(0x0A)
+        pipe.fileHandleForWriting.write(payload)
+    }
+
+    func sendInput(_ rawText: String) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        // Local shell shortcut (!cmd)
+        if trimmed.hasPrefix("!") && trimmed.count > 1 {
+            let cmd = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+            sendJSON(["type": "local_shell", "id": UUID().uuidString, "cmd": cmd, "cwd": workspacePath])
+            return
+        }
+
+        // /btw side question (works even while a task is in flight!)
+        if trimmed.lowercased() == "/btw" || trimmed.lowercased().hasPrefix("/btw ") {
+            let q = trimmed.count > 4 ? String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces) : "?"
+            sendBtw(q)
+            return
+        }
+
+        // /host <target>
+        if trimmed.lowercased().hasPrefix("/host ") {
+            let newHost = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+            if !newHost.isEmpty {
+                sshHost = newHost
+                sshCwd = ""
+                statusNote = "SSH target set to \(newHost)"
+            }
+            return
+        }
+
+        // /ssh [host] <cmd> one-shot
+        if trimmed.lowercased().hasPrefix("/ssh ") {
+            let rest = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            let parts = rest.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            var targetHost = sshHost
+            var cmd = rest
+            if parts.count == 2 {
+                let first = String(parts[0])
+                if ["t450", "t470", "mac"].contains(first.lowercased()) || first.contains("@") {
+                    targetHost = first
+                    cmd = String(parts[1])
+                }
+            }
+            dispatchPrompt(cmd, modeOverride: .ssh, hostOverride: targetHost)
+            return
+        }
+
+        if trimmed.lowercased() == "/ssh" {
+            mode = (mode == .ssh) ? .build : .ssh
+            return
+        }
+
+        if trimmed.lowercased() == "/new" {
+            resetWorkspaceSession()
+            return
+        }
+
+        if trimmed.lowercased() == "/clear" {
+            activeTab.messages.removeAll()
+            objectWillChange.send()
+            return
+        }
+
+        dispatchPrompt(trimmed)
+    }
+
+    func sendBtw(_ question: String) {
+        let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        activeTab.messages.append(ChatMessage(role: .user, text: "/btw \(q)", mode: .plan))
+        objectWillChange.send()
+        sendJSON([
+            "type": "btw",
+            "id": "btw_" + String(UUID().uuidString.prefix(8)),
+            "question": q,
+            "cwd": workspacePath
+        ])
+    }
+
+    func dispatchPrompt(_ prompt: String, modeOverride: AppMode? = nil, hostOverride: String? = nil) {
+        let effMode = modeOverride ?? mode
+        let effHost = hostOverride ?? sshHost
+        let tab = activeTab
+
+        if tab.title == "New session" {
+            tab.title = String(prompt.prefix(28))
+        }
+
+        var attachDict: [String: String] = [:]
+        var attachNames: [String] = []
+        if effMode != .ssh {
+            for path in pendingAttachments {
+                if let content = try? String(contentsOfFile: path, encoding: .utf8) {
+                    let name = URL(fileURLWithPath: path).lastPathComponent
+                    attachDict[name] = String(content.prefix(24000))
+                    attachNames.append(name)
+                    tab.contextFiles.insert(name)
+                }
+            }
+        }
+        pendingAttachments.removeAll()
+
+        let displayPrompt = (effMode == .ssh) ? "[\(effHost)] $ \(prompt)" : prompt
+        tab.messages.append(ChatMessage(
+            role: .user,
+            text: displayPrompt,
+            mode: effMode,
+            attachments: attachNames
+        ))
+
+        let reqId = String(UUID().uuidString.prefix(8)).lowercased()
+        tab.busy = true
+        self.inFlight = true
+        self.inFlightTabID = tab.id
+
+        var payload: [String: Any] = [
+            "type": "prompt",
+            "id": reqId,
+            "prompt": prompt,
+            "cwd": workspacePath,
+            "model": effMode == .ssh ? "ssh:\(effHost)" : activeModel,
+            "mode": effMode.rawValue
+        ]
+        if effMode == .ssh {
+            payload["ssh_host"] = effHost
+        } else if tab.messages.count <= 1 {
+            if let items = try? FileManager.default.contentsOfDirectory(atPath: workspacePath) {
+                let visible = items.filter { !$0.hasPrefix(".") }.prefix(20)
+                if !visible.isEmpty { payload["files"] = Array(visible) }
+            }
+        }
+        if !attachDict.isEmpty {
+            payload["attachments"] = attachDict
+        }
+        objectWillChange.send()
+        sendJSON(payload)
+    }
+
+    func cancelActiveTurn() {
+        sendJSON(["type": "cancel"])
+        if let tab = tabs.first(where: { $0.id == inFlightTabID }) {
+            tab.busy = false
+        }
+        inFlight = false
+        inFlightTabID = nil
+    }
+
+    func resetWorkspaceSession() {
+        sendJSON(["type": "cmd", "cmd": "new", "cwd": workspacePath])
+        activeTab.messages.removeAll()
+        activeTab.title = "New session"
+        activeTab.modifiedFiles.removeAll()
+        activeTab.contextFiles.removeAll()
+    }
+
+    func clearWhatsAppKeys() {
+        sendJSON(["type": "cmd", "cmd": "clear_keys"])
+    }
+
+    func openNewTab() {
+        let t = SessionTab()
+        tabs.append(t)
+        activeTabID = t.id
+    }
+
+    func closeTab(_ id: UUID) {
+        guard tabs.count > 1, let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        tabs.remove(at: idx)
+        if activeTabID == id {
+            let nextIdx = max(0, min(idx, tabs.count - 1))
+            activeTabID = tabs[nextIdx].id
+        }
+    }
+
+    func chooseWorkspaceFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: workspacePath)
+        if panel.runModal() == .OK, let url = panel.url {
+            workspacePath = url.path
+        }
+    }
+}
