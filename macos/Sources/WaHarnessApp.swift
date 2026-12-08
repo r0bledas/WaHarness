@@ -2,9 +2,43 @@ import AppKit
 import SwiftUI
 
 final class WaHarnessAppDelegate: NSObject, NSApplicationDelegate {
+    private var observers: [NSObjectProtocol] = []
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
         NSApp.activate(ignoringOtherApps: true)
+        installTransparentFieldEditorHook()
+    }
+
+    /// Prevents macOS AppKit's shared NSTextView field editor from painting a black (#000000)
+    /// background behind typed characters inside .textFieldStyle(.plain) raised (#141414) cards.
+    private func installTransparentFieldEditorHook() {
+        let names: [Notification.Name] = [
+            NSControl.textDidBeginEditingNotification,
+            NSControl.textDidChangeNotification,
+            NSTextView.didChangeSelectionNotification
+        ]
+        for name in names {
+            let tok = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { note in
+                let tv: NSTextView? = (note.object as? NSTextView)
+                    ?? ((note.object as? NSTextField)?.currentEditor() as? NSTextView)
+                guard let editor = tv else { return }
+                if let tf = editor.delegate as? NSTextField {
+                    if tf.isBezeled || tf.isBordered { return }
+                    tf.drawsBackground = false
+                    tf.backgroundColor = .clear
+                    tf.cell?.drawsBackground = false
+                }
+                editor.drawsBackground = false
+                editor.backgroundColor = .clear
+                editor.typingAttributes.removeValue(forKey: .backgroundColor)
+                if let storage = editor.textStorage, storage.length > 0 {
+                    storage.removeAttribute(.backgroundColor, range: NSRange(location: 0, length: storage.length))
+                }
+            }
+            observers.append(tok)
+        }
     }
 }
 

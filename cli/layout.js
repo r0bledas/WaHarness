@@ -58,6 +58,16 @@ function padVisible(s, width, bgAnsi = "") {
     return bgAnsi ? `${s}${bgAnsi}${pad}${RESET}` : `${s}${pad}`;
 }
 
+function padSurface(s, width, bgAnsi = "") {
+    if (!bgAnsi) return padVisible(s, width);
+    const str = String(s || "");
+    const recolored = bgAnsi + str.split(RESET).join(RESET + bgAnsi);
+    const v = visibleLen(str);
+    if (v > width) return fitAnsi(recolored, width);
+    const pad = " ".repeat(Math.max(0, width - v));
+    return `${recolored}${bgAnsi}${pad}${RESET}`;
+}
+
 // OpenCode v2 semantic color palettes (24-bit TrueColor + 16-color System fallback)
 const THEMES = {
     opencode: {
@@ -191,9 +201,9 @@ function canonicalToolName(action) {
 }
 
 function shouldShowSidebar(cols, sidebarMode = "auto", hasMessages = false) {
-    if (!hasMessages) return false;
     if (sidebarMode === "hide") return false;
     if (sidebarMode === "show") return cols >= 64;
+    if (!hasMessages) return false;
     // OpenCode "auto": dock right sidebar automatically when width > 120
     return cols > WIDE_BREAKPOINT;
 }
@@ -295,7 +305,7 @@ function buildSidebarLines({
     const innerW = Math.max(16, width - 4);
     const bg = T.bgRaised;
     const row = (content = "") => {
-        const fitted = padVisible(content, innerW, bg);
+        const fitted = padSurface(content, innerW, bg);
         return `${bg}${T.subtle}│${bg} ${fitted}${bg} ${RESET}`;
     };
 
@@ -310,7 +320,9 @@ function buildSidebarLines({
     lines.push(row(`${bg}${T.text}${BOLD}Context${RESET}`));
     lines.push(row(`${bg}${T.muted}${tokens.toLocaleString()} tokens (~${pct}%)${RESET}`));
     lines.push(row(`${bg}${T.muted}${tab.messages.length} events · ${tab.toolCount || 0} tools${RESET}`));
-    const modeBadge = mode === "ssh" ? `${T.success}SSH` : (mode === "plan" ? `${T.info}Plan` : `${T.primary}Build`);
+    const modeBadge = mode === "web"
+        ? `${T.warning}Web`
+        : (mode === "ssh" ? `${T.success}SSH` : (mode === "plan" ? `${T.info}Plan` : `${T.primary}Build`));
     lines.push(row(`${bg}${T.muted}${clipPlain(activeModel, innerW - 8)} · ${modeBadge}${RESET}`));
     lines.push(row(""));
 
@@ -375,6 +387,7 @@ module.exports = {
     clipPlain,
     fitAnsi,
     padVisible,
+    padSurface,
     canonicalToolName,
     shouldShowSidebar,
     computeSidebarWidth,

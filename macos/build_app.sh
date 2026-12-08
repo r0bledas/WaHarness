@@ -10,13 +10,15 @@ BREW_CLI="/opt/homebrew/opt/waharness/libexec/cli"
 pkill -f "WaHarness.app/Contents/MacOS/WaHarnessApp" 2>/dev/null || true
 pkill -f "libexec/cli/sidecar.js" 2>/dev/null || true
 
-# 1. Install/update sidecar.js and transport.js into Homebrew WaHarness
-for jsf in sidecar.js transport.js; do
+# 1. Install/update CLI TUI + sidecar modules into Homebrew WaHarness
+for jsf in tui.js layout.js sidecar.js transport.js; do
     if [ -f "${SCRIPT_DIR}/../cli/${jsf}" ] && [ -d "${BREW_CLI}" ]; then
         cp -f "${SCRIPT_DIR}/../cli/${jsf}" "${BREW_CLI}/${jsf}"
+        chmod +x "${BREW_CLI}/tui.js" 2>/dev/null || true
         echo "[OK] Installed ${jsf} -> ${BREW_CLI}/${jsf}"
     elif [ -f "${SCRIPT_DIR}/${jsf}" ] && [ -d "${BREW_CLI}" ]; then
         cp -f "${SCRIPT_DIR}/${jsf}" "${BREW_CLI}/${jsf}"
+        chmod +x "${BREW_CLI}/tui.js" 2>/dev/null || true
         echo "[OK] Installed ${jsf} -> ${BREW_CLI}/${jsf}"
     fi
 done

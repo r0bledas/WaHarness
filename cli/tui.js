@@ -5,7 +5,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const https = require("https");
-const WhatsAppTransport = require("./transport");
+const zlib = require("zlib");
 const { executeCommand, readFile, writeFile, editFile, undoLastEdit, listDirectory, globFiles, grepFiles } = require("./tools");
 const {
     RESET,
@@ -15,6 +15,7 @@ const {
     clipPlain,
     fitAnsi,
     padVisible,
+    padSurface,
     canonicalToolName,
     shouldShowSidebar,
     computeSidebarWidth,
@@ -22,7 +23,7 @@ const {
     buildSidebarLines
 } = require("./layout");
 
-const APP_VERSION = "1.2.9";
+const APP_VERSION = "1.3.5";
 const CONFIG_DIR = path.join(os.homedir(), ".waharness");
 const CONFIG_PATH = path.join(CONFIG_DIR, "config.json");
 
@@ -137,12 +138,18 @@ const MODEL_CATALOG = [
 
 const SLASH_COMMANDS = [
     { cmd: "/models", title: "Switch model", desc: "Open 29-model selector popup" },
-    { cmd: "/mode", title: "Cycle Build / Plan / SSH", desc: "Switch Build <-> Plan <-> SSH terminal mode" },
+    { cmd: "/mode", title: "Cycle Build / Plan / SSH / Web", desc: "Switch Build <-> Plan <-> SSH <-> Web (Shift+Tab)" },
+    { cmd: "/web", title: "Toggle Web mode or search/open URL", desc: "Usage: /web [query or https://url]" },
+    { cmd: "/home", title: "Web Home (Bing Search)", desc: "Open main Bing search page in Web mode" },
+    { cmd: "/back", title: "Web history Back", desc: "Go back to previous page in Web tab history" },
+    { cmd: "/forward", title: "Web history Forward", desc: "Go forward in Web tab history" },
+    { cmd: "/browser", title: "Open current Web page locally", desc: "Open zero-rate downloaded HTML snapshot in macOS browser" },
     { cmd: "/ssh", title: "Toggle SSH mode or run cmd", desc: "Usage: /ssh (toggle) or /ssh [t450|t470|user@ip] <cmd>" },
     { cmd: "/host", title: "Switch SSH target host", desc: "Usage: /host t450 | t470 | mac | user@ip" },
-    { cmd: "/btw", title: "Isolated side question", desc: "Ask a quick question mid-task or in SSH mode without losing context" },
+    { cmd: "/btw", title: "Isolated side question", desc: "Ask a quick question in any mode without losing context" },
+    { cmd: "/settings", title: "WaHarness Settings", desc: "Configure model, SSH host, Web Reader/Rich, & reset auth keys" },
     { cmd: "/sidebar", title: "Toggle right sidebar", desc: "Show/hide context & files sidebar (Ctrl+B)" },
-    { cmd: "/tab", title: "Manage session tabs", desc: "Usage: /tab new | close | next | prev" },
+    { cmd: "/tab", title: "Manage session tabs", desc: "Usage: /tab new | close | next | prev (Ctrl+N / Ctrl+W)" },
     { cmd: "/rename", title: "Rename chat tab", desc: "Usage: /rename <title>" },
     { cmd: "/theme", title: "Switch theme", desc: "Open live OpenCode v2 theme selector" },
     { cmd: "/new", title: "New session", desc: "Reset isolated T450 session for this workspace" },
@@ -150,10 +157,120 @@ const SLASH_COMMANDS = [
     { cmd: "/undo", title: "Undo last edit", desc: "Revert the last agent file edit" },
     { cmd: "/status", title: "Session status", desc: "Inspect tunnel, JID, model & workspace" },
     { cmd: "/update", title: "Check & install updates", desc: "Check latest release & run brew upgrade waharness" },
-    { cmd: "/clear", title: "Clear screen", desc: "Return to centered Home view" },
-    { cmd: "/help", title: "Shortcuts & help", desc: "Show commands, tabs, sidebar, !shell & @file" },
-    { cmd: "/exit", title: "Exit WaHarness", desc: "Quit WaHarness TUI" }
+    { cmd: "/clear", title: "Clear screen", desc: "Clear current view or Web history" },
+    { cmd: "/help", title: "Shortcuts & help", desc: "Show commands, Shift+Tab modes, tabs, !shell & @file" },
+    { cmd: "/exit", title: "Exit WaHarness", desc: "Abort active stream & quit WaHarness TUI" }
 ];
+
+function decodeHtmlEntities(str) {
+    return String(str || "")
+        .replace(/&nbsp;/gi, " ")
+        .replace(/&amp;/gi, "&")
+        .replace(/&lt;/gi, "<")
+        .replace(/&gt;/gi, ">")
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;|&apos;/gi, "'")
+        .replace(/&mdash;/gi, "—")
+        .replace(/&ndash;/gi, "–")
+        .replace(/&middot;|&bull;/gi, "·")
+        .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+            try { return String.fromCodePoint(parseInt(hex, 16)); } catch (_) { return ""; }
+        })
+        .replace(/&#(\d+);/g, (_, dec) => {
+            try { return String.fromCodePoint(parseInt(dec, 10)); } catch (_) { return ""; }
+        });
+}
+
+function htmlToTerminalView(htmlStr, pageUrl = "", pageTitle = "") {
+    const raw = String(htmlStr || "");
+    const isRich = raw.includes('class="wah-rich-canvas"') || raw.includes("wah-hb");
+    let title = pageTitle || "";
+    if (!title) {
+        const tm = raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+        if (tm) title = decodeHtmlEntities(tm[1].replace(/\s+/g, " ").trim());
+    }
+
+    const links = [];
+    const seenUrls = new Set();
+    const resolveHref = (href) => {
+        const h = decodeHtmlEntities(String(href || "").trim());
+        if (!h || h.startsWith("#") || /^javascript:/i.test(h) || /^mailto:/i.test(h) || /^data:/i.test(h)) {
+            return null;
+        }
+        try {
+            if (/^https?:\/\//i.test(h)) return h;
+            if (pageUrl && /^https?:\/\//i.test(pageUrl)) return new URL(h, pageUrl).toString();
+        } catch (_) {}
+        return null;
+    };
+
+    let body = raw
+        .replace(/<script[\s\S]*?<\/script>/gi, "")
+        .replace(/<style[\s\S]*?<\/style>/gi, "")
+        .replace(/<svg[\s\S]*?<\/svg>/gi, "")
+        .replace(/<noscript[\s\S]*?<\/noscript>/gi, "")
+        .replace(/<head[\s\S]*?<\/head>/gi, "");
+
+    body = body.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_, attrs, inner) => {
+        const hm = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+        const href = hm ? (hm[1] || hm[2] || hm[3] || "") : "";
+        const titleAttrM = attrs.match(/\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+        const titleAttr = titleAttrM ? (titleAttrM[1] || titleAttrM[2] || "") : "";
+        const textClean = decodeHtmlEntities(inner.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()) || decodeHtmlEntities(titleAttr.trim());
+        const fullUrl = resolveHref(href);
+        if (!fullUrl) return textClean;
+        let idx = links.findIndex((l) => l.url === fullUrl);
+        if (idx === -1 && links.length < 45 && !seenUrls.has(fullUrl)) {
+            seenUrls.add(fullUrl);
+            links.push({ url: fullUrl, label: textClean || fullUrl });
+            idx = links.length - 1;
+        }
+        if (idx !== -1) {
+            return textClean ? `${textClean} [${idx + 1}]` : `[${idx + 1}]`;
+        }
+        return textClean;
+    });
+
+    body = body
+        .replace(/<h1[^>]*>([\s\S]*?)<\/h1>/gi, "\n# $1\n")
+        .replace(/<h2[^>]*>([\s\S]*?)<\/h2>/gi, "\n## $1\n")
+        .replace(/<h3[^>]*>([\s\S]*?)<\/h3>/gi, "\n### $1\n")
+        .replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, "\n- $1")
+        .replace(/<br\s*\/?>/gi, "\n")
+        .replace(/<\/(p|div|section|article|tr|header|footer|blockquote|pre)>/gi, "\n")
+        .replace(/<[^>]+>/g, " ");
+
+    const lines = decodeHtmlEntities(body)
+        .split("\n")
+        .map((l) => l.replace(/[ \t]+/g, " ").trim())
+        .filter((l, i, arr) => l !== "" || (i > 0 && arr[i - 1] !== ""));
+
+    const out = [];
+    if (title) out.push(`# ${title}`);
+    if (pageUrl) out.push(`URL: ${pageUrl}`);
+    out.push("");
+
+    if (isRich && lines.filter(Boolean).length < 6) {
+        out.push("Rich HTML Retina 2x Interactive Page downloaded via zero-rate tunnel.");
+        out.push("Run /browser to view the full visual WebP + CSS snapshot locally, or follow a link below:");
+        out.push("");
+    } else {
+        out.push(...lines.slice(0, 260));
+    }
+
+    if (links.length > 0) {
+        out.push("");
+        out.push("## Links (type number 1-" + links.length + " in Web mode to open)");
+        for (let i = 0; i < Math.min(25, links.length); i++) {
+            const lbl = clipPlain(links[i].label || links[i].url, 48);
+            const u = clipPlain(links[i].url, 62);
+            out.push(`- [${i + 1}] ${lbl} — ${u}`);
+        }
+    }
+    out.push("");
+    out.push("Tip: Type a link number (e.g. 1), a new query/URL, /back, /forward, /home, or /browser.");
+    return { title: title || pageUrl || "Web Page", text: out.join("\n").trim(), links };
+}
 
 function shortPath(p) {
     const home = os.homedir();
@@ -187,12 +304,14 @@ class WaHarnessTUI {
         const saved = loadUserConfig();
         this.cwd = process.cwd();
         this.activeModel = saved.model || "gemini-4-argon-medium";
-        this.mode = "build"; // "build" | "plan" | "ssh"
+        this.mode = "build"; // "build" | "plan" | "ssh" | "web"
         this.sshHost = saved.sshHost || "t450";
         this.sshCwd = "";
+        this.webRichMode = Boolean(saved.webRichMode);
         this.themeName = (saved.theme && THEMES[saved.theme]) ? saved.theme : "opencode";
         this.sidebarMode = saved.sidebarMode || "auto"; // "auto" | "show" | "hide"
         this.updateAvailable = null;
+        const WhatsAppTransport = require("./transport");
         this.transport = new WhatsAppTransport();
 
         this.tabs = [this.createTab()];
@@ -219,7 +338,9 @@ class WaHarnessTUI {
         this.inFlight = false;
         this.activeReq = null;
         this.completedIds = new Set();
+        this.abortedIds = new Set();
         this.pollTimer = null;
+        this.pollCount = 0;
         this.spinnerTimer = null;
         this.streamTimer = null;
         this.spinnerFrame = 0;
@@ -243,8 +364,20 @@ class WaHarnessTUI {
             contextFiles: new Set(),
             toolCount: 0,
             busy: false,
-            unread: false
+            unread: false,
+            webHistory: [],
+            webHistoryIdx: -1,
+            lastLinks: []
         };
+    }
+
+    cycleMode() {
+        const modes = ["build", "plan", "ssh", "web"];
+        this.mode = modes[(modes.indexOf(this.mode) + 1) % modes.length];
+        const label = this.mode === "ssh"
+            ? `SSH [${this.sshHost}]`
+            : (this.mode === "web" ? `WEB (${this.webRichMode ? "Rich HTML" : "Reader"})` : this.mode.toUpperCase());
+        this.showToast(`Mode: ${label} (Shift+Tab)`);
     }
 
     get activeTab() {
@@ -279,11 +412,19 @@ class WaHarnessTUI {
     }
 
     closeCurrentTab() {
+        if (this.inFlight && this.inFlightTabIdx === this.activeTabIdx) {
+            this.cancelInFlight(true);
+        }
         if (this.tabs.length <= 1) {
             this.tabs[0] = this.createTab();
             this.activeTabIdx = 0;
             this.showToast("Reset session to Home");
             return;
+        }
+        if (this.inFlightTabIdx > this.activeTabIdx) {
+            this.inFlightTabIdx -= 1;
+        } else if (this.inFlightTabIdx === this.activeTabIdx) {
+            this.inFlightTabIdx = -1;
         }
         this.tabs.splice(this.activeTabIdx, 1);
         this.activeTabIdx = Math.max(0, Math.min(this.activeTabIdx, this.tabs.length - 1));
@@ -336,6 +477,8 @@ class WaHarnessTUI {
     persistPreferences() {
         saveUserConfig({
             model: this.activeModel,
+            sshHost: this.sshHost,
+            webRichMode: this.webRichMode,
             theme: this.themeName,
             sidebarMode: this.sidebarMode
         });
@@ -363,6 +506,9 @@ class WaHarnessTUI {
         process.on("exit", () => {
             process.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l");
         });
+        process.on("SIGINT", () => this.cleanupAndExit());
+        process.on("SIGTERM", () => this.cleanupAndExit());
+        process.on("SIGHUP", () => this.cleanupAndExit());
 
         this.setupRawInput();
         process.stdout.on("resize", () => this.render());
@@ -394,23 +540,110 @@ class WaHarnessTUI {
 
         this.transport.on("disconnected", ({ shouldReconnect }) => {
             if (!shouldReconnect) {
-                this.showToast("WhatsApp logged out. Delete ~/.waharness/auth_info to re-pair.", 6000);
+                this.showToast("WhatsApp logged out. Run /settings to reset auth keys.", 6000);
             }
             this.render();
         });
 
         this.transport.on("message", (msg) => this.handleInbound(msg));
 
+        this.transport.on("file_start", ({ caption }) => {
+            if (!this.inFlight || !this.activeReq) return;
+            try {
+                const meta = JSON.parse(caption.substring("!WAH_FILE:".length).trim());
+                if (meta.id && (this.abortedIds.has(meta.id) || this.completedIds.has(meta.id))) return;
+                const kb = meta.bytes ? ` (${Math.max(1, Math.round(meta.bytes / 1024))} KB)` : "";
+                this.updateSpinner(`Downloading zero-rate page${kb}...`);
+            } catch (_) {}
+        });
+
+        this.transport.on("file", ({ caption, buffer }) => {
+            if (!this.inFlight || !this.activeReq) return;
+            try {
+                const meta = JSON.parse(caption.substring("!WAH_FILE:".length).trim());
+                if (meta.id && (this.abortedIds.has(meta.id) || this.completedIds.has(meta.id))) return;
+                if (meta.id) this.completedIds.add(meta.id);
+                let htmlStr = "";
+                try {
+                    htmlStr = zlib.gunzipSync(buffer).toString("utf8");
+                } catch (_) {
+                    htmlStr = buffer.toString("utf8");
+                }
+                const targetTab = this.tabs[this.inFlightTabIdx] || this.activeTab;
+                targetTab.busy = false;
+                if (this.inFlightTabIdx !== -1 && this.inFlightTabIdx !== this.activeTabIdx) {
+                    targetTab.unread = true;
+                }
+                this.clearPollTimer();
+                this.stopSpinner();
+                this.activeReq = null;
+                this.inFlight = false;
+
+                const finalUrl = meta.url || "";
+                const parsed = htmlToTerminalView(htmlStr, finalUrl, (meta.title || "").replace(/^\[Rich\]\s*/i, ""));
+                const snap = {
+                    url: finalUrl,
+                    title: parsed.title,
+                    html: htmlStr,
+                    text: parsed.text,
+                    links: parsed.links,
+                    dur: meta.dur || 0
+                };
+                if (targetTab.webHistoryIdx < targetTab.webHistory.length - 1) {
+                    targetTab.webHistory = targetTab.webHistory.slice(0, targetTab.webHistoryIdx + 1);
+                }
+                targetTab.webHistory.push(snap);
+                targetTab.webHistoryIdx = targetTab.webHistory.length - 1;
+                targetTab.lastLinks = parsed.links;
+                targetTab.title = clipPlain(parsed.title, 28);
+                targetTab.messages.push({
+                    role: "assistant",
+                    text: parsed.text,
+                    model: this.webRichMode ? "web:rich" : "web:reader",
+                    dur: meta.dur || 0
+                });
+                this.render();
+            } catch (e) {
+                this.clearPollTimer();
+                this.stopSpinner();
+                this.activeReq = null;
+                this.inFlight = false;
+                this.messages.push({ role: "system", text: `✗ Web file decode error: ${e.message}` });
+                this.render();
+            }
+        });
+
+        this.transport.on("file_error", ({ error }) => {
+            if (!this.inFlight) return;
+            this.clearPollTimer();
+            this.stopSpinner();
+            this.activeReq = null;
+            this.inFlight = false;
+            this.messages.push({ role: "system", text: `✗ Web download error: ${error}` });
+            this.render();
+        });
+
         this.render();
         await this.transport.init();
     }
 
     cleanupAndExit() {
+        const oldId = this.activeReq && this.activeReq.id ? this.activeReq.id : "";
         if (this.spinnerTimer) clearInterval(this.spinnerTimer);
         if (this.pollTimer) clearInterval(this.pollTimer);
         if (this.streamTimer) clearInterval(this.streamTimer);
-        process.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l");
-        process.exit(0);
+        const finishExit = () => {
+            process.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l");
+            process.exit(0);
+        };
+        if (oldId && this.transport && this.transport.connected) {
+            this.transport
+                .sendMessage("!WAH_CMD:" + JSON.stringify({ cmd: "abort", target_id: oldId, cwd: this.cwd }))
+                .catch(() => {})
+                .finally(() => setTimeout(finishExit, 60));
+        } else {
+            finishExit();
+        }
     }
 
     getSlashSuggestions() {
@@ -457,7 +690,7 @@ class WaHarnessTUI {
             }
             if (b && b.listStartRow && y >= b.listStartRow && y < b.listStartRow + b.listVisibleCount) {
                 const clickedRel = y - b.listStartRow;
-                this.modal.selectedIdx = (b.listStartIdx || 0) + clickedRel;
+                this.modal.cursor = (b.listStartIdx || 0) + clickedRel;
                 await this.handleModalKey("", { name: "return" });
                 return;
             }
@@ -496,14 +729,20 @@ class WaHarnessTUI {
             const modBtn = this.hitboxes.modelBtn;
             const palBtn = this.hitboxes.paletteBtn;
             if (mBtn && x >= mBtn.x1 && x <= mBtn.x2) {
-                const modes = ["build", "plan", "ssh"];
-                this.mode = modes[(modes.indexOf(this.mode) + 1) % modes.length];
-                this.showToast(`Switched mode to ${this.mode === "ssh" ? `SSH [${this.sshHost}]` : this.mode.toUpperCase()}`);
+                this.cycleMode();
                 return;
             }
             if (modBtn && x >= modBtn.x1 && x <= modBtn.x2) {
-                if (this.mode === "ssh") {
-                    this.showToast(`SSH host: ${this.sshHost} (${this.sshCwd || "~"}) — /host t450 | t470 | mac`, 4000);
+                if (this.mode === "web") {
+                    this.webRichMode = !this.webRichMode;
+                    this.persistPreferences();
+                    this.showToast(`Web Engine: ${this.webRichMode ? "Rich HTML (Retina 2x)" : "Reader (Fast Text + Links)"}`);
+                } else if (this.mode === "ssh") {
+                    const presets = ["t450", "t470", "mac"];
+                    this.sshHost = presets[(presets.indexOf(this.sshHost) + 1) % presets.length];
+                    this.sshCwd = "";
+                    this.persistPreferences();
+                    this.showToast(`SSH target set to ${this.sshHost}`);
                 } else {
                     this.openModelModal();
                 }
@@ -579,15 +818,21 @@ class WaHarnessTUI {
                 return;
             }
 
-            // Global Ctrl+T -> Open New Session Tab
-            if (key.ctrl && key.name === "t") {
+            // Global Ctrl+T or Ctrl+N (when modal closed) -> Open New Session Tab
+            if (key.ctrl && (key.name === "t" || (!this.modal && key.name === "n"))) {
                 this.openNewTab();
                 return;
             }
 
-            // Global Ctrl+W -> Close Current Session Tab
+            // Global Ctrl+W -> Close Current Session Tab (or abort & reset to Home if 1 tab)
             if (key.ctrl && key.name === "w") {
                 this.closeCurrentTab();
+                return;
+            }
+
+            // Global Shift+Tab (\x1b[Z) -> Cycle Build -> Plan -> SSH -> Web seamlessly
+            if (!this.modal && (key.sequence === "\x1b[Z" || (key.name === "tab" && key.shift))) {
+                this.cycleMode();
                 return;
             }
 
@@ -627,16 +872,13 @@ class WaHarnessTUI {
             if (key.name === "tab") {
                 if (slashMatches.length > 0) {
                     const pick = slashMatches[this.slashIdx % slashMatches.length];
-                    this.inputBuffer = pick.cmd === "/cd" ? "/cd " : pick.cmd;
+                    this.inputBuffer = ["/cd", "/web", "/ssh", "/host", "/btw", "/rename"].includes(pick.cmd) ? `${pick.cmd} ` : pick.cmd;
                     this.cursorPos = this.inputBuffer.length;
                     this.slashIdx = 0;
                     this.render();
                     return;
                 }
-                const modes = ["build", "plan", "ssh"];
-                this.mode = modes[(modes.indexOf(this.mode) + 1) % modes.length];
-                const modeNote = this.mode === "ssh" ? `SSH [${this.sshHost}]` : this.mode.toUpperCase();
-                this.showToast(`Switched mode to ${modeNote}`);
+                this.cycleMode();
                 return;
             }
 
@@ -794,6 +1036,16 @@ class WaHarnessTUI {
                     }
                 }
 
+                // In Web mode, typing a link number (e.g. "1" or "12") opens that numbered link directly
+                if (this.mode === "web" && /^\d+$/.test(submitted)) {
+                    const linkIdx = parseInt(submitted, 10) - 1;
+                    const links = this.activeTab.lastLinks || [];
+                    if (linkIdx >= 0 && linkIdx < links.length) {
+                        await this.dispatchPrompt(links[linkIdx].url, { mode: "web" });
+                        return;
+                    }
+                }
+
                 await this.dispatchPrompt(submitted);
                 return;
             }
@@ -854,6 +1106,18 @@ class WaHarnessTUI {
         this.render();
     }
 
+    openSettingsModal(cursor = 0, confirmReset = false) {
+        this.modal = {
+            type: "settings",
+            title: "WaHarness Settings",
+            subtitle: "Saved in ~/.waharness/config.json",
+            query: "",
+            cursor,
+            confirmReset
+        };
+        this.render();
+    }
+
     openInfoModal(title, lines) {
         this.modal = {
             type: "info",
@@ -903,6 +1167,52 @@ class WaHarnessTUI {
                 badge: "",
                 active: k === this.themeName
             }));
+            if (!q) return list;
+            return list.filter(
+                (it) => it.title.toLowerCase().includes(q) || it.desc.toLowerCase().includes(q)
+            );
+        }
+        if (this.modal.type === "settings") {
+            const list = [
+                {
+                    id: "model",
+                    title: "Default LLM Model",
+                    desc: `${this.activeModel} (Enter to pick)`,
+                    active: true
+                },
+                {
+                    id: "ssh_host",
+                    title: "Default SSH Host",
+                    desc: `${this.sshHost} (Enter to cycle t450 / t470 / mac)`,
+                    active: true
+                },
+                {
+                    id: "web_rich",
+                    title: "Web Engine Mode",
+                    desc: this.webRichMode ? "Rich HTML (Retina 2x Snapshot)" : "Reader (Fast Text + Numbered Links)",
+                    active: this.webRichMode
+                },
+                {
+                    id: "sidebar",
+                    title: "Right Sidebar",
+                    desc: `Mode: ${this.sidebarMode.toUpperCase()} (Enter to cycle auto / show / hide)`,
+                    active: this.sidebarMode !== "hide"
+                },
+                {
+                    id: "theme",
+                    title: "Color Theme",
+                    desc: `${this.T.name} (Enter to pick)`,
+                    active: true
+                },
+                {
+                    id: "reset_keys",
+                    title: this.modal.confirmReset ? "CONFIRM RESET KEYS?" : "Reset WhatsApp Auth Keys",
+                    desc: this.modal.confirmReset
+                        ? "Press Enter again to wipe ~/.waharness/auth_info & re-pair"
+                        : "Clear Baileys session keys and display fresh QR",
+                    active: false
+                }
+            ];
             if (!q) return list;
             return list.filter(
                 (it) => it.title.toLowerCase().includes(q) || it.desc.toLowerCase().includes(q)
@@ -974,6 +1284,7 @@ class WaHarnessTUI {
         if (key.name === "return" || key.name === "enter") {
             const picked = items[this.modal.cursor];
             const type = this.modal.type;
+            const confirmWasSet = Boolean(this.modal.confirmReset);
             this.modal = null;
             if (picked) {
                 if (type === "model") {
@@ -993,6 +1304,50 @@ class WaHarnessTUI {
                     }
                     await this.handleSlashCommand(picked.id);
                     return;
+                } else if (type === "settings") {
+                    const curIdx = items.indexOf(picked);
+                    if (picked.id === "model") {
+                        this.openModelModal();
+                        return;
+                    } else if (picked.id === "theme") {
+                        this.openThemeModal();
+                        return;
+                    } else if (picked.id === "ssh_host") {
+                        const hosts = ["t450", "t470", "mac"];
+                        this.sshHost = hosts[(hosts.indexOf(this.sshHost) + 1) % hosts.length];
+                        this.sshCwd = "";
+                        this.persistPreferences();
+                        this.openSettingsModal(curIdx, false);
+                        return;
+                    } else if (picked.id === "web_rich") {
+                        this.webRichMode = !this.webRichMode;
+                        this.persistPreferences();
+                        this.openSettingsModal(curIdx, false);
+                        return;
+                    } else if (picked.id === "sidebar") {
+                        const modes = ["auto", "show", "hide"];
+                        this.sidebarMode = modes[(modes.indexOf(this.sidebarMode) + 1) % modes.length];
+                        this.persistPreferences();
+                        this.openSettingsModal(curIdx, false);
+                        return;
+                    } else if (picked.id === "reset_keys") {
+                        if (!confirmWasSet) {
+                            this.openSettingsModal(curIdx, true);
+                            return;
+                        }
+                        try {
+                            const authDir = path.join(CONFIG_DIR, "auth_info");
+                            if (fs.existsSync(authDir)) {
+                                fs.rmSync(authDir, { recursive: true, force: true });
+                            }
+                            this.showToast("Auth keys cleared. Generating fresh WhatsApp QR...", 5000);
+                            await this.transport.init();
+                        } catch (e) {
+                            this.showToast(`Failed to clear keys: ${e.message}`, 5000);
+                        }
+                        this.render();
+                        return;
+                    }
                 }
             }
             this.render();
@@ -1043,19 +1398,29 @@ class WaHarnessTUI {
         }
     }
 
-    cancelInFlight() {
+    cancelInFlight(silent = false) {
         if (!this.inFlight) return;
         this.clearPollTimer();
         this.stopSpinner();
-        if (this.activeReq && this.activeReq.id) {
-            this.completedIds.add(this.activeReq.id);
+        const oldId = this.activeReq && this.activeReq.id ? this.activeReq.id : "";
+        if (oldId) {
+            this.completedIds.add(oldId);
+            this.abortedIds.add(oldId);
         }
+        if (this.chunkBuffers) this.chunkBuffers.clear();
         this.activeReq = null;
         this.inFlight = false;
         const tab = this.tabs[this.inFlightTabIdx] || this.activeTab;
         tab.busy = false;
-        this.messages.push({ role: "system", text: "✗ Turn cancelled by user." });
-        this.render();
+        if (oldId && this.transport && this.transport.connected) {
+            this.transport
+                .sendMessage("!WAH_CMD:" + JSON.stringify({ cmd: "abort", target_id: oldId, cwd: this.cwd }))
+                .catch(() => {});
+        }
+        if (!silent) {
+            this.messages.push({ role: "system", text: "✗ Turn cancelled by user." });
+            this.render();
+        }
     }
 
     clearPollTimer() {
@@ -1067,12 +1432,18 @@ class WaHarnessTUI {
 
     startPollWatchdog() {
         this.clearPollTimer();
+        this.pollCount = 0;
         this.pollTimer = setInterval(async () => {
             if (!this.inFlight || !this.activeReq || !this.transport.connected) return;
+            this.pollCount += 1;
+            if (this.pollCount > 2) {
+                this.clearPollTimer();
+                return;
+            }
             try {
                 await this.transport.sendMessage("!WAH_POLL:" + JSON.stringify(this.activeReq));
             } catch (_) {}
-        }, 9000);
+        }, 28000);
     }
 
     pseudoStreamAssistantMessage(fullText, model, dur) {
@@ -1189,21 +1560,117 @@ class WaHarnessTUI {
                 this.render();
                 break;
 
+            case "/settings":
+            case "/setting":
+            case "/config":
+                this.openSettingsModal();
+                break;
+
             case "/mode":
             case "/plan":
             case "/build":
                 if (action === "/plan" || arg.toLowerCase() === "plan") {
                     this.mode = "plan";
+                    if (action === "/plan" && arg && arg.toLowerCase() !== "plan") {
+                        await this.dispatchPrompt(arg, { mode: "plan" });
+                        return;
+                    }
                 } else if (action === "/build" || arg.toLowerCase() === "build") {
                     this.mode = "build";
+                    if (action === "/build" && arg && arg.toLowerCase() !== "build") {
+                        await this.dispatchPrompt(arg, { mode: "build" });
+                        return;
+                    }
                 } else if (arg.toLowerCase() === "ssh") {
                     this.mode = "ssh";
+                } else if (arg.toLowerCase() === "web") {
+                    this.mode = "web";
                 } else {
-                    const modes = ["build", "plan", "ssh"];
-                    this.mode = modes[(modes.indexOf(this.mode) + 1) % modes.length];
+                    this.cycleMode();
+                    return;
                 }
-                this.showToast(`Switched mode to ${this.mode === "ssh" ? `SSH [${this.sshHost}]` : this.mode.toUpperCase()}`);
+                this.showToast(`Mode: ${this.mode === "ssh" ? `SSH [${this.sshHost}]` : (this.mode === "web" ? `WEB (${this.webRichMode ? "Rich HTML" : "Reader"})` : this.mode.toUpperCase())}`);
                 break;
+
+            case "/web":
+                if (!arg) {
+                    this.mode = this.mode === "web" ? "build" : "web";
+                    this.showToast(
+                        this.mode === "web"
+                            ? `WEB mode ON (${this.webRichMode ? "Rich HTML" : "Reader"}) — enter a search query or URL`
+                            : "Switched mode back to BUILD"
+                    );
+                } else {
+                    this.mode = "web";
+                    await this.dispatchPrompt(arg, { mode: "web" });
+                }
+                break;
+
+            case "/home":
+                this.mode = "web";
+                await this.dispatchPrompt("https://www.bing.com", { mode: "web" });
+                break;
+
+            case "/back": {
+                const tab = this.activeTab;
+                if (tab.webHistoryIdx > 0) {
+                    tab.webHistoryIdx -= 1;
+                    const snap = tab.webHistory[tab.webHistoryIdx];
+                    tab.lastLinks = snap.links || [];
+                    tab.title = clipPlain(snap.title, 28);
+                    tab.messages.push({ role: "assistant", text: snap.text, model: "web:history", dur: 0 });
+                    this.scrollOffset = 0;
+                    this.render();
+                } else {
+                    this.showToast("No earlier Web history in this tab.");
+                }
+                break;
+            }
+
+            case "/forward": {
+                const tab = this.activeTab;
+                if (tab.webHistoryIdx + 1 < tab.webHistory.length) {
+                    tab.webHistoryIdx += 1;
+                    const snap = tab.webHistory[tab.webHistoryIdx];
+                    tab.lastLinks = snap.links || [];
+                    tab.title = clipPlain(snap.title, 28);
+                    tab.messages.push({ role: "assistant", text: snap.text, model: "web:history", dur: 0 });
+                    this.scrollOffset = 0;
+                    this.render();
+                } else {
+                    this.showToast("No forward Web history in this tab.");
+                }
+                break;
+            }
+
+            case "/browser":
+            case "/open": {
+                if (action === "/open" && /^\d+$/.test(arg)) {
+                    const lIdx = parseInt(arg, 10) - 1;
+                    const links = this.activeTab.lastLinks || [];
+                    if (lIdx >= 0 && lIdx < links.length) {
+                        this.mode = "web";
+                        await this.dispatchPrompt(links[lIdx].url, { mode: "web" });
+                        return;
+                    }
+                }
+                const tab = this.activeTab;
+                const snap = tab.webHistory[tab.webHistoryIdx];
+                if (!snap || !snap.html) {
+                    this.showToast("No downloaded Web snapshot in this tab yet. Run /web <query> first.");
+                    break;
+                }
+                const tmpHtml = path.join(os.tmpdir(), "waharness_page.html");
+                try {
+                    fs.writeFileSync(tmpHtml, snap.html, "utf8");
+                    const opener = process.platform === "darwin" ? `open "${tmpHtml}"` : (process.platform === "win32" ? `start "" "${tmpHtml}"` : `xdg-open "${tmpHtml}"`);
+                    await executeCommand(opener, this.cwd, 10);
+                    this.showToast(`Opened offline zero-rate snapshot: ${tmpHtml}`);
+                } catch (e) {
+                    this.showToast(`Failed to open snapshot: ${e.message}`);
+                }
+                break;
+            }
 
             case "/ssh":
                 if (!arg) {
@@ -1235,6 +1702,7 @@ class WaHarnessTUI {
                 } else {
                     this.sshHost = arg.trim();
                     this.sshCwd = "";
+                    this.persistPreferences();
                     this.showToast(`SSH target set to ${this.sshHost}`);
                 }
                 break;
@@ -1342,27 +1810,29 @@ class WaHarnessTUI {
 
             case "/help":
                 this.openInfoModal("OpenCode Shortcuts & Commands", [
+                    "Shift+Tab / Tab: Cycle Build -> Plan -> SSH -> Web mode",
                     "Ctrl+P         : Open centered Command Palette popup",
-                    "Ctrl+B         : Toggle right sidebar (context, files, chat name)",
-                    "Ctrl+T / W     : Open new session tab / close current tab",
+                    "Ctrl+B         : Toggle right sidebar (seamless across all 4 modes)",
+                    "Ctrl+N / T / W : Open new session tab / close tab (or reset Home)",
                     "Alt+Left/Right : Switch between open session tabs",
-                    "/models        : Open centered 29-model selector popup",
-                    "/theme         : Open live OpenCode v2 theme switcher popup",
-                    "/rename <name> : Rename the current session tab",
-                    "Tab            : Cycle Build -> Plan -> SSH mode (or complete /cmd)",
-                    "/ssh [cmd]     : Toggle Tunnel SSH mode or run one-shot cmd on T450/T470",
-                    "/host <target> : Switch SSH target (t450, t470, mac, user@ip)",
+                    "/settings      : Configure model, SSH host, Web Reader/Rich, & auth keys",
+                    "/web [query]   : Zero-rate Bing/Wikipedia search & web reader (/home /back /browser)",
+                    "/ssh [cmd]     : Toggle Tunnel SSH mode or run cmd on T450/T470/Mac",
+                    "/btw <question>: Isolated side question in any mode (including Web & SSH)",
                     "!<command>     : Execute local shell command (!git status)",
                     "@<filepath>    : Attach local file into prompt (@app.js)",
-                    "/cd <dir>      : Switch active directory & isolated session",
-                    "/undo          : Revert last file edit made by the agent",
-                    "PgUp / PgDn    : Scroll conversation history",
-                    "Esc            : Dismiss popup or cancel in-flight turn"
+                    "PgUp / PgDn    : Scroll conversation history (or mouse wheel)",
+                    "Esc            : Dismiss popup or abort active remote stream"
                 ]);
                 break;
 
             case "/clear":
                 this.messages = [];
+                if (this.mode === "web") {
+                    this.activeTab.webHistory = [];
+                    this.activeTab.webHistoryIdx = -1;
+                    this.activeTab.lastLinks = [];
+                }
                 this.scrollOffset = 0;
                 this.render();
                 break;
@@ -1453,17 +1923,20 @@ class WaHarnessTUI {
     async dispatchPrompt(userPrompt, overrideOpts = null) {
         const effectiveMode = (overrideOpts && overrideOpts.mode) || this.mode;
         const effectiveHost = (overrideOpts && overrideOpts.sshHost) || this.sshHost;
-        const attachments = effectiveMode === "ssh" ? {} : this.resolveInlineMentions(userPrompt);
+        const attachments = (effectiveMode === "ssh" || effectiveMode === "web") ? {} : this.resolveInlineMentions(userPrompt);
         const tab = this.activeTab;
-        if (tab.title === "New session" && userPrompt.trim()) {
+        if (tab.title === "New session" && userPrompt.trim() && effectiveMode !== "web") {
             tab.title = clipPlain(userPrompt.trim().replace(/\s+/g, " "), 32);
         }
         for (const att of Object.keys(attachments)) {
             tab.contextFiles.add(att);
         }
+        const displayPrompt = effectiveMode === "ssh"
+            ? `[${effectiveHost}] $ ${userPrompt}`
+            : (effectiveMode === "web" ? `[Web] ${userPrompt}` : userPrompt);
         tab.messages.push({
             role: "user",
-            text: effectiveMode === "ssh" ? `[${effectiveHost}] $ ${userPrompt}` : userPrompt,
+            text: displayPrompt,
             mode: effectiveMode,
             attachments: Object.keys(attachments)
         });
@@ -1472,9 +1945,11 @@ class WaHarnessTUI {
         this.inFlightTabIdx = this.activeTabIdx;
         tab.busy = true;
         this.startSpinner(
-            effectiveMode === "ssh"
-                ? `SSH [${effectiveHost}] running...`
-                : `Thinking (${this.activeModel})...`
+            effectiveMode === "web"
+                ? `Fetching via T450 Web Engine (${this.webRichMode ? "Rich HTML" : "Reader"})...`
+                : (effectiveMode === "ssh"
+                    ? `SSH [${effectiveHost}] running...`
+                    : `Sending over WhatsApp (${this.activeModel})...`)
         );
 
         if (!(await this.waitForConnection(8000))) {
@@ -1494,11 +1969,13 @@ class WaHarnessTUI {
             id: reqId,
             prompt: userPrompt,
             cwd: this.cwd,
-            model: effectiveMode === "ssh" ? `ssh:${effectiveHost}` : this.activeModel,
+            model: effectiveMode === "web" ? "web" : (effectiveMode === "ssh" ? `ssh:${effectiveHost}` : this.activeModel),
             mode: effectiveMode
         };
         if (effectiveMode === "ssh") {
             this.activeReq.ssh_host = effectiveHost;
+        } else if (effectiveMode === "web") {
+            if (this.webRichMode) this.activeReq.web_rich = true;
         } else if (tab.messages.length <= 1) {
             const visibleFiles = this.getTopLevelFiles().filter((f) => !f.startsWith(".")).slice(0, 20);
             if (visibleFiles.length > 0) this.activeReq.files = visibleFiles;
@@ -1521,12 +1998,27 @@ class WaHarnessTUI {
     }
 
     async handleInbound({ text }) {
+        if (text.startsWith("!WAH_ACK:")) {
+            if (!this.inFlight || !this.activeReq) return;
+            try {
+                const ack = JSON.parse(text.substring("!WAH_ACK:".length).trim());
+                if (ack.id && this.abortedIds.has(ack.id)) return;
+                if (ack.stage === "working" && ack.elapsed) {
+                    this.updateSpinner(`✓ Received by T450 · Working (${ack.elapsed}s)...`);
+                } else {
+                    this.updateSpinner("✓ Received by T450 · Inference started...");
+                }
+            } catch (_) {}
+            return;
+        }
+
         if (text.startsWith("!WAH_CHUNK:")) {
+            if (!this.inFlight || !this.activeReq) return;
             try {
                 const chunk = JSON.parse(text.substring("!WAH_CHUNK:".length).trim());
                 if (!this.chunkBuffers) this.chunkBuffers = new Map();
                 const key = chunk.id;
-                if (!key || !chunk.total) return;
+                if (!key || !chunk.total || this.abortedIds.has(key)) return;
                 if (!this.chunkBuffers.has(key)) {
                     this.chunkBuffers.set(key, {
                         prefix: chunk.prefix || "!WAH_DONE:",
@@ -1539,6 +2031,9 @@ class WaHarnessTUI {
                 if (buf.parts[chunk.idx] === undefined) {
                     buf.parts[chunk.idx] = chunk.data || "";
                     buf.received++;
+                }
+                if (buf.total > 1) {
+                    this.updateSpinner(`Receiving response (${buf.received}/${buf.total})...`);
                 }
                 if (buf.received >= buf.total) {
                     this.chunkBuffers.delete(key);
@@ -1696,11 +2191,17 @@ class WaHarnessTUI {
     buildPromptBoxLines(boxWidth) {
         const T = this.T;
         const innerW = boxWidth - 4;
-        const borderCol = this.mode === "ssh" ? T.success : (this.mode === "plan" ? T.info : T.primary);
-        const modeTitle = this.mode === "ssh" ? `SSH [${this.sshHost}]` : (this.mode === "plan" ? "Plan" : "Build");
-        const placeholder = this.mode === "ssh"
-            ? `Run on ${this.sshHost} (${this.sshCwd || "~"}) — /host to switch, Tab to cycle mode`
-            : PLACEHOLDERS[this.placeholderIdx % PLACEHOLDERS.length];
+        const borderCol = this.mode === "web"
+            ? T.warning
+            : (this.mode === "ssh" ? T.success : (this.mode === "plan" ? T.info : T.primary));
+        const modeTitle = this.mode === "web"
+            ? "Web"
+            : (this.mode === "ssh" ? `SSH [${this.sshHost}]` : (this.mode === "plan" ? "Plan" : "Build"));
+        const placeholder = this.mode === "web"
+            ? "Search the web, paste a URL, enter link #, or run /btw..."
+            : (this.mode === "ssh"
+                ? `Run on ${this.sshHost} (${this.sshCwd || "~"}) — /host to switch, Shift+Tab to cycle mode`
+                : PLACEHOLDERS[this.placeholderIdx % PLACEHOLDERS.length]);
 
         let inputLine;
         if (this.inputBuffer.length > 0) {
@@ -1725,36 +2226,39 @@ class WaHarnessTUI {
 
         const modelObj = MODEL_CATALOG.find((m) => m.id === this.activeModel);
         const providerName = modelObj ? modelObj.provider : "T450";
-        const metaLeft = this.mode === "ssh"
-            ? `${borderCol}${BOLD}${modeTitle}${RESET} ${T.muted}·${RESET} ${T.text}${clipPlain(this.sshCwd || "~", 28)}${RESET} ${T.muted}· Tunnel SSH${RESET}`
-            : `${borderCol}${BOLD}${modeTitle}${RESET} ${T.muted}·${RESET} ${T.text}${this.activeModel}${RESET} ${T.muted}· ${providerName}${RESET}`;
-        const metaRight = `${T.muted}tab${RESET} ${T.subtle}mode${RESET}  ${T.muted}ctrl+p${RESET} ${T.subtle}commands${RESET}`;
+        const webEngineLabel = this.webRichMode ? "Rich HTML" : "Reader";
+        const metaLeft = this.mode === "web"
+            ? `${borderCol}${BOLD}${modeTitle}${RESET} ${T.muted}·${RESET} ${T.text}${webEngineLabel}${RESET} ${T.muted}· Web Engine${RESET}`
+            : (this.mode === "ssh"
+                ? `${borderCol}${BOLD}${modeTitle}${RESET} ${T.muted}·${RESET} ${T.text}${clipPlain(this.sshCwd || "~", 28)}${RESET} ${T.muted}· Tunnel SSH${RESET}`
+                : `${borderCol}${BOLD}${modeTitle}${RESET} ${T.muted}·${RESET} ${T.text}${this.activeModel}${RESET} ${T.muted}· ${providerName}${RESET}`);
+        const metaRight = `${T.muted}shift+tab${RESET} ${T.subtle}mode${RESET}  ${T.muted}ctrl+p${RESET} ${T.subtle}commands${RESET}`;
         const gap = Math.max(1, innerW - visibleLen(metaLeft) - visibleLen(metaRight));
         const metaLine = visibleLen(metaLeft) + visibleLen(metaRight) + 1 <= innerW
             ? metaLeft + " ".repeat(gap) + metaRight
             : fitAnsi(metaLeft, innerW);
+
+        const bgCard = T.bgRaised || "";
+        const padCard = (content) => padSurface(content, innerW, bgCard);
 
         const lines = [];
         // Optional inline slash autocomplete dropdown right above the composer box
         const suggestions = this.getSlashSuggestions();
         if (suggestions.length > 0 && !this.modal && !this.inFlight) {
             const maxShow = Math.min(6, suggestions.length);
-            lines.push(`${T.subtle}╭${"─".repeat(boxWidth - 2)}╮${RESET}`);
+            lines.push(`${T.subtle}${bgCard}╭${"─".repeat(boxWidth - 2)}╮${RESET}`);
             for (let i = 0; i < maxShow; i++) {
                 const s = suggestions[i];
                 const isSel = i === (this.slashIdx % suggestions.length);
                 const plainRow = ` ${s.cmd.padEnd(11)} ${clipPlain(s.desc, innerW - 14)}`.slice(0, innerW).padEnd(innerW, " ");
                 if (isSel) {
-                    lines.push(`${T.subtle}│${RESET} ${T.selectBg}${BOLD}${plainRow}${RESET} ${T.subtle}│${RESET}`);
+                    lines.push(`${T.subtle}${bgCard}│${RESET}${bgCard} ${T.selectBg}${BOLD}${plainRow}${RESET}${bgCard} ${T.subtle}│${RESET}`);
                 } else {
                     const rowStr = ` ${T.primary}${s.cmd.padEnd(11)}${RESET} ${T.muted}${clipPlain(s.desc, innerW - 14)}${RESET}`;
-                    lines.push(`${T.subtle}│${RESET} ${padVisible(rowStr, innerW)} ${T.subtle}│${RESET}`);
+                    lines.push(`${T.subtle}${bgCard}│${RESET}${bgCard} ${padCard(rowStr)}${bgCard} ${T.subtle}│${RESET}`);
                 }
             }
         }
-
-        const bgCard = T.bgRaised || "";
-        const padCard = (content) => `${bgCard}${padVisible(content, innerW, bgCard)}${RESET}`;
 
         lines.push(
             `${borderCol}${bgCard}╭${"─".repeat(boxWidth - 2)}╮${RESET}`,
@@ -1768,9 +2272,11 @@ class WaHarnessTUI {
             innerW,
             modeLen: visibleLen(modeTitle),
             modelStart: visibleLen(modeTitle) + 3,
-            modelLen: this.mode === "ssh"
-                ? visibleLen(clipPlain(this.sshCwd || "~", 28))
-                : visibleLen(this.activeModel),
+            modelLen: this.mode === "web"
+                ? visibleLen(webEngineLabel)
+                : (this.mode === "ssh"
+                    ? visibleLen(clipPlain(this.sshCwd || "~", 28))
+                    : visibleLen(this.activeModel)),
             paletteLen: visibleLen("ctrl+p commands")
         };
         return lines;
@@ -1784,10 +2290,12 @@ class WaHarnessTUI {
         for (const m of this.messages) {
             if (m.role === "user") {
                 // OpenCode UserMessage card: bgRaised surface + OpenCode mode color left bar (┃)
-                const bar = m.mode === "ssh" ? T.success : (m.mode === "plan" ? T.info : T.primary);
+                const bar = m.mode === "web"
+                    ? T.warning
+                    : (m.mode === "ssh" ? T.success : (m.mode === "plan" ? T.info : T.primary));
                 const bg = T.bgRaised || "";
                 const cardW = Math.max(20, colWidth - 3);
-                const cardRow = (inner) => `${bar}${bg}┃${RESET}${bg}  ${padVisible(inner, cardW - 3, bg)}${RESET}`;
+                const cardRow = (inner) => `${bar}${bg}┃${RESET}${bg}  ${padSurface(inner, cardW - 3, bg)}${RESET}`;
                 lines.push(cardRow(""));
                 for (const wLine of wrapText(m.text, Math.max(16, cardW - 5))) {
                     lines.push(cardRow(`${bg}${T.text}${BOLD}${wLine}`));
@@ -1875,28 +2383,30 @@ class WaHarnessTUI {
     buildModalBox() {
         if (!this.modal) return null;
         const T = this.T;
+        const bgM = T.bgRaised || "";
         const modalW = Math.min(72, this.cols - 4);
         const innerW = modalW - 4;
+        const mRow = (content) => `${T.primary}${bgM}│${RESET}${bgM} ${padSurface(content, innerW, bgM)}${bgM} ${T.primary}│${RESET}`;
 
         const headerRow = (titleText, subText) => {
             const left = `${T.text}${BOLD}${titleText}${RESET}${subText ? `  ${T.muted}${subText}${RESET}` : ""}`;
             const right = `${T.muted}esc${RESET}`;
             const leftFitted = fitAnsi(left, Math.max(10, innerW - 4));
             const gap = Math.max(1, innerW - visibleLen(leftFitted) - 3);
-            return `${T.primary}│${RESET} ${leftFitted}${" ".repeat(gap)}${right} ${T.primary}│${RESET}`;
+            return mRow(`${leftFitted}${" ".repeat(gap)}${right}`);
         };
 
         if (this.modal.type === "info") {
             const box = [
-                `${T.primary}╭${"─".repeat(modalW - 2)}╮${RESET}`,
+                `${T.primary}${bgM}╭${"─".repeat(modalW - 2)}╮${RESET}`,
                 headerRow(this.modal.title, ""),
-                `${T.primary}├${"─".repeat(modalW - 2)}┤${RESET}`
+                `${T.primary}${bgM}├${"─".repeat(modalW - 2)}┤${RESET}`
             ];
             for (const l of this.modal.lines || []) {
-                box.push(`${T.primary}│${RESET} ${padVisible(`${T.text}${clipPlain(l, innerW)}${RESET}`, innerW)} ${T.primary}│${RESET}`);
+                box.push(mRow(`${T.text}${clipPlain(l, innerW)}${RESET}`));
             }
-            box.push(`${T.primary}╰${"─".repeat(modalW - 2)}╯${RESET}`);
-            return { width: modalW, lines: box };
+            box.push(`${T.primary}${bgM}╰${"─".repeat(modalW - 2)}╯${RESET}`);
+            return { width: modalW, lines: box, startIdx: 0 };
         }
 
         const items = this.getModalItems();
@@ -1912,14 +2422,14 @@ class WaHarnessTUI {
             : `${T.muted}Type to filter or use ↑/↓ arrows...${RESET}`;
 
         const box = [
-            `${T.primary}╭${"─".repeat(modalW - 2)}╮${RESET}`,
+            `${T.primary}${bgM}╭${"─".repeat(modalW - 2)}╮${RESET}`,
             headerRow(this.modal.title, this.modal.subtitle || ""),
-            `${T.primary}│${RESET} ${padVisible(`${T.info}❯${RESET} ${searchStr}`, innerW)} ${T.primary}│${RESET}`,
-            `${T.primary}├${"─".repeat(modalW - 2)}┤${RESET}`
+            mRow(`${T.info}❯${RESET} ${searchStr}`),
+            `${T.primary}${bgM}├${"─".repeat(modalW - 2)}┤${RESET}`
         ];
 
         if (items.length === 0) {
-            box.push(`${T.primary}│${RESET} ${padVisible(`${T.error}No matches for "${clipPlain(this.modal.query, innerW - 20)}"${RESET}`, innerW)} ${T.primary}│${RESET}`);
+            box.push(mRow(`${T.error}No matches for "${clipPlain(this.modal.query, innerW - 20)}"${RESET}`));
         } else {
             const titleColW = Math.min(28, Math.floor(innerW * 0.48));
             const descColW = Math.max(10, innerW - titleColW - 6);
@@ -1932,13 +2442,13 @@ class WaHarnessTUI {
 
                 if (isSel) {
                     const rowPlain = `▌ ${dot} ${tPlain} ${dPlain}`.slice(0, innerW).padEnd(innerW, " ");
-                    box.push(`${T.primary}│${RESET} ${T.selectBg}${BOLD}${rowPlain}${RESET} ${T.primary}│${RESET}`);
+                    box.push(`${T.primary}${bgM}│${RESET}${bgM} ${T.selectBg}${BOLD}${rowPlain}${RESET}${bgM} ${T.primary}│${RESET}`);
                 } else {
                     const dotCol = it.active ? `${T.success}●${RESET}` : " ";
                     const tCol = it.active ? `${T.primary}${BOLD}${tPlain}${RESET}` : `${T.text}${tPlain}${RESET}`;
                     const dCol = `${T.muted}${dPlain}${RESET}`;
                     const rowStr = `  ${dotCol} ${tCol} ${dCol}`;
-                    box.push(`${T.primary}│${RESET} ${padVisible(rowStr, innerW)} ${T.primary}│${RESET}`);
+                    box.push(mRow(rowStr));
                 }
             }
         }
@@ -1951,12 +2461,12 @@ class WaHarnessTUI {
             : `${T.muted}${clipPlain(footerLeft, innerW)}${RESET}`;
 
         box.push(
-            `${T.primary}├${"─".repeat(modalW - 2)}┤${RESET}`,
-            `${T.primary}│${RESET} ${padVisible(footerContent, innerW)} ${T.primary}│${RESET}`,
-            `${T.primary}╰${"─".repeat(modalW - 2)}╯${RESET}`
+            `${T.primary}${bgM}├${"─".repeat(modalW - 2)}┤${RESET}`,
+            mRow(footerContent),
+            `${T.primary}${bgM}╰${"─".repeat(modalW - 2)}╯${RESET}`
         );
 
-        return { width: modalW, lines: box };
+        return { width: modalW, lines: box, startIdx: start };
     }
 
     render() {
@@ -1984,45 +2494,79 @@ class WaHarnessTUI {
         });
 
         const isHome = this.messages.length === 0 && !this.inFlight;
+        const showHomeSidebar = isHome && shouldShowSidebar(W, this.sidebarMode, false) && !(this.qrLines && this.qrLines.length > 0);
 
         // 1. CENTERED HOME ROUTE (OpenCode home.tsx: centered Logo + maxWidth=75 Prompt)
         if (isHome) {
-            const boxWidth = Math.min(75, W - 4);
+            const homeSidebarW = showHomeSidebar ? computeSidebarWidth(W) : 0;
+            const homeAreaW = showHomeSidebar ? Math.max(36, W - 1 - homeSidebarW) : W;
+            const centerHome = (lineStr, widthHint = null) => {
+                const vLen = widthHint !== null ? widthHint : visibleLen(lineStr);
+                const padLeft = Math.max(0, Math.floor((homeAreaW - vLen) / 2));
+                return fitAnsi(" ".repeat(padLeft) + lineStr, homeAreaW - (showHomeSidebar ? 0 : 1));
+            };
+            const boxWidth = Math.min(75, homeAreaW - 4);
             const promptBox = this.buildPromptBoxLines(boxWidth);
             const block = [];
 
             if (this.qrLines && this.qrLines.length > 0) {
-                block.push(centerLine(`${T.primary}${BOLD}Scan QR in WhatsApp -> Linked Devices${RESET}`));
+                block.push(centerHome(`${T.primary}${BOLD}Scan QR in WhatsApp -> Linked Devices${RESET}`));
                 block.push("");
                 for (const ql of this.qrLines) {
-                    block.push(centerLine(ql));
+                    block.push(centerHome(ql));
                 }
             } else {
                 for (const [leftPart, gapPart, rightPart] of LOGO_LINES) {
                     const logoRow = `${T.muted}${leftPart}${RESET}${gapPart}${T.text}${BOLD}${rightPart}${RESET}`;
-                    block.push(centerLine(logoRow, 46));
+                    block.push(centerHome(logoRow, 46));
                 }
                 if (this.updateAvailable) {
-                    block.push(centerLine(`${T.primary}/update${RESET} ${T.muted}to install v${this.updateAvailable} (current v${APP_VERSION})${RESET}`));
+                    block.push(centerHome(`${T.primary}/update${RESET} ${T.muted}to install v${this.updateAvailable} (current v${APP_VERSION})${RESET}`));
                 } else {
                     block.push("");
                 }
                 for (const pLine of promptBox) {
-                    block.push(centerLine(pLine, boxWidth));
+                    block.push(centerHome(pLine, boxWidth));
                 }
                 block.push("");
-                const tip = `${T.muted}Type ${T.text}/${T.muted} commands · ${T.text}tab${T.muted} build/plan · ${T.text}ctrl+t${T.muted} new tab · ${T.text}ctrl+b${T.muted} sidebar · ${T.text}ctrl+p${T.muted} palette${RESET}`;
-                block.push(centerLine(tip));
+                const tip = `${T.muted}Type ${T.text}/${T.muted} commands · ${T.text}shift+tab${T.muted} build/plan/ssh/web · ${T.text}ctrl+n${T.muted} tab · ${T.text}ctrl+b${T.muted} sidebar · ${T.text}/settings${RESET}`;
+                block.push(centerHome(tip));
             }
 
-            const startRow = Math.max(2, Math.floor((H - 2 - block.length) / 2) + 1);
-            for (let i = 0; i < block.length && startRow + i < H - 1; i++) {
-                screen[startRow + i] = block[i];
+            const bodyHeight = Math.max(6, H - 2);
+            const leftHomeRows = new Array(bodyHeight).fill("");
+            const startRel = Math.max(1, Math.floor((bodyHeight - block.length) / 2));
+            for (let i = 0; i < block.length && startRel + i < bodyHeight; i++) {
+                leftHomeRows[startRel + i] = block[i];
             }
+
+            if (showHomeSidebar) {
+                const sidebarModelBadge = this.mode === "web"
+                    ? (this.webRichMode ? "Rich HTML" : "Reader")
+                    : (this.mode === "ssh" ? `ssh:${this.sshHost}` : this.activeModel);
+                const homeSbRows = buildSidebarLines({
+                    tab: this.activeTab,
+                    width: homeSidebarW,
+                    height: bodyHeight,
+                    theme: T,
+                    activeModel: sidebarModelBadge,
+                    mode: this.mode,
+                    connected: this.transport.connected,
+                    shortCwd: shortPath(this.cwd)
+                });
+                for (let i = 0; i < bodyHeight; i++) {
+                    screen[1 + i] = fitAnsi(padVisible(leftHomeRows[i], homeAreaW) + homeSbRows[i], W - 1);
+                }
+            } else {
+                for (let i = 0; i < bodyHeight; i++) {
+                    screen[1 + i] = leftHomeRows[i];
+                }
+            }
+
             if (!(this.qrLines && this.qrLines.length > 0) && this._lastComposerMeta) {
                 const cm = this._lastComposerMeta;
-                const metaRowIdx = startRow + LOGO_LINES.length + 1 + promptBox.length - 2;
-                const boxLeftCol = Math.max(0, Math.floor((W - boxWidth) / 2)) + 1;
+                const metaRowIdx = 1 + startRel + LOGO_LINES.length + 1 + promptBox.length - 2;
+                const boxLeftCol = Math.max(0, Math.floor((homeAreaW - boxWidth) / 2)) + 1;
                 this.hitboxes.metaRow = metaRowIdx + 1;
                 this.hitboxes.modeBtn = { x1: boxLeftCol + 2, x2: boxLeftCol + 2 + cm.modeLen };
                 this.hitboxes.modelBtn = { x1: boxLeftCol + 2 + cm.modelStart, x2: boxLeftCol + 2 + cm.modelStart + cm.modelLen };
@@ -2084,13 +2628,16 @@ class WaHarnessTUI {
             }
 
             // Optional 42-col right sidebar (chat title, context tokens, modified files, context files)
+            const sidebarModelBadge = this.mode === "web"
+                ? (this.webRichMode ? "Rich HTML" : "Reader")
+                : (this.mode === "ssh" ? `ssh:${this.sshHost}` : this.activeModel);
             const sidebarRows = showSidebar
                 ? buildSidebarLines({
                       tab: this.activeTab,
                       width: sidebarW,
                       height: bodyHeight,
                       theme: T,
-                      activeModel: this.mode === "ssh" ? `ssh:${this.sshHost}` : this.activeModel,
+                      activeModel: sidebarModelBadge,
                       mode: this.mode,
                       connected: this.transport.connected,
                       shortCwd: shortPath(this.cwd)
@@ -2111,14 +2658,10 @@ class WaHarnessTUI {
         const connBadge = this.transport.connected
             ? `${T.success}●${RESET} ${T.muted}zero-rate tunnel${RESET}`
             : `${T.warning || T.primary}◌${RESET} ${T.muted}connecting...${RESET}`;
-        const sidebarHint = !isHome ? ` ${T.subtle}·${RESET} ${T.muted}ctrl+b sidebar${RESET}` : "";
+        const sidebarHint = ` ${T.subtle}·${RESET} ${T.muted}ctrl+b sidebar${RESET}`;
         const footLeft = `  ${T.muted}${shortPath(this.cwd)}${RESET}${sidebarHint}`;
-        if (!isHome) {
-            const cwdEnd = 2 + visibleLen(shortPath(this.cwd)) + 3;
-            this.hitboxes.sidebarBtn = { x1: cwdEnd, x2: cwdEnd + 15 };
-        } else {
-            this.hitboxes.sidebarBtn = null;
-        }
+        const cwdEnd = 2 + visibleLen(shortPath(this.cwd)) + 3;
+        this.hitboxes.sidebarBtn = { x1: cwdEnd, x2: cwdEnd + 15 };
         const verTag = this.updateAvailable
             ? `${T.primary}v${APP_VERSION} -> v${this.updateAvailable} (/update)${RESET}`
             : `${T.muted}v${APP_VERSION}${RESET}`;
@@ -2140,7 +2683,7 @@ class WaHarnessTUI {
                     y2: mTop + modalObj.lines.length,
                     listStartRow: this.modal.type !== "info" ? (mTop + 5) : 0,
                     listVisibleCount: Math.max(0, modalObj.lines.length - 6),
-                    listStartIdx: 0
+                    listStartIdx: modalObj.startIdx || 0
                 };
                 for (let i = 0; i < modalObj.lines.length && mTop + i < H - 1; i++) {
                     screen[mTop + i] = centerLine(modalObj.lines[i], modalObj.width);

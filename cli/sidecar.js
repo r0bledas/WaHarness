@@ -26,7 +26,7 @@ const {
 
 const CONFIG_DIR = path.join(os.homedir(), ".waharness");
 const LOCK_PATH = path.join(CONFIG_DIR, "sidecar.lock");
-const SIDECAR_VERSION = "1.2.9";
+const SIDECAR_VERSION = "1.3.5";
 
 function emit(obj) {
     try {
