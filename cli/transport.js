@@ -166,11 +166,28 @@ class WhatsAppTransport extends EventEmitter {
             }
         });
 
+        const unwrapInnerMessage = (mObj) => {
+            let cur = mObj;
+            for (let depth = 0; depth < 4 && cur; depth++) {
+                const next =
+                    cur.ephemeralMessage?.message ||
+                    cur.viewOnceMessage?.message ||
+                    cur.viewOnceMessageV2?.message ||
+                    cur.documentWithCaptionMessage?.message ||
+                    cur.editedMessage?.message;
+                if (next) cur = next;
+                else break;
+            }
+            return cur || mObj;
+        };
+
         this.sock.ev.on("messages.upsert", async (m) => {
             for (const msg of (m.messages || [])) {
                 if (!msg || !msg.message) continue;
                 const from = msg.key.remoteJid;
-                const docMsg = msg.message.documentMessage || msg.message.documentWithCaptionMessage?.message?.documentMessage;
+                const inner = unwrapInnerMessage(msg.message);
+
+                const docMsg = inner.documentMessage;
                 const docCaption = (docMsg?.caption || "").trim();
                 if (docMsg && docCaption.startsWith("!WAH_FILE:")) {
                     if (
@@ -193,8 +210,8 @@ class WhatsAppTransport extends EventEmitter {
                 }
 
                 const text = (
-                    msg.message.conversation ||
-                    msg.message.extendedTextMessage?.text ||
+                    inner.conversation ||
+                    inner.extendedTextMessage?.text ||
                     ""
                 ).trim();
                 if (!text) continue;

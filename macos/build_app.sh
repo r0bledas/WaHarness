@@ -6,6 +6,10 @@ APP_NAME="WaHarness"
 APP_BUNDLE="/Applications/${APP_NAME}.app"
 BREW_CLI="/opt/homebrew/opt/waharness/libexec/cli"
 
+# 0. Stop any running WaHarnessApp / sidecar.js instances cleanly before upgrading
+pkill -f "WaHarness.app/Contents/MacOS/WaHarnessApp" 2>/dev/null || true
+pkill -f "libexec/cli/sidecar.js" 2>/dev/null || true
+
 # 1. Install/update sidecar.js and transport.js into Homebrew WaHarness
 for jsf in sidecar.js transport.js; do
     if [ -f "${SCRIPT_DIR}/../cli/${jsf}" ] && [ -d "${BREW_CLI}" ]; then
@@ -46,9 +50,9 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key>
     <string>lat.raudel.waharness</string>
     <key>CFBundleVersion</key>
-    <string>1.3.2</string>
+    <string>1.3.4</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.3.2</string>
+    <string>1.3.4</string>
     <key>CFBundleExecutable</key>
     <string>WaHarnessApp</string>
     <key>CFBundlePackageType</key>

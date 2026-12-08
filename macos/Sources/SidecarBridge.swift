@@ -13,17 +13,27 @@ final class SidecarBridge: ObservableObject {
     @Published var tabs: [SessionTab] = [SessionTab()]
     @Published var activeTabID: UUID
     @Published var mode: AppMode = .build
-    @Published var activeModel: String = "gemini-4-hydrogen-low"
-    @Published var sshHost: String = "t450"
+    @Published var activeModel: String = "gemini-4-hydrogen-low" {
+        didSet { UserDefaults.standard.set(activeModel, forKey: "wah_active_model") }
+    }
+    @Published var sshHost: String = "t450" {
+        didSet { UserDefaults.standard.set(sshHost, forKey: "wah_ssh_host") }
+    }
     @Published var sshCwd: String = ""
-    @Published var webRichMode: Bool = false
+    @Published var webRichMode: Bool = true {
+        didSet { UserDefaults.standard.set(webRichMode, forKey: "wah_web_rich_mode") }
+    }
+    @Published var urlBarText: String = ""
+    @Published var workspacePath: String = FileManager.default.homeDirectoryForCurrentUser.path {
+        didSet { UserDefaults.standard.set(workspacePath, forKey: "wah_workspace_path") }
+    }
+    @Published var pendingAttachments: [String] = []
+    @Published var showSidebar: Bool = true
+    @Published var showSettingsSheet: Bool = false
+    @Published var inFlight: Bool = false
     @Published var progressFraction: Double? = nil
     @Published var progressLabel: String = ""
     @Published var ackStageText: String = ""
-    @Published var workspacePath: String = FileManager.default.homeDirectoryForCurrentUser.path
-    @Published var pendingAttachments: [String] = []
-    @Published var showSidebar: Bool = true
-    @Published var inFlight: Bool = false
 
     private var process: Process?
     private var stdinPipe: Pipe?
@@ -32,12 +42,14 @@ final class SidecarBridge: ObservableObject {
     private var inFlightTabID: UUID?
     private var lineBuffer = Data()
     private var isStopping = false
+    private var keyMonitor: Any?
 
     init() {
         let initial = SessionTab()
         self.tabs = [initial]
         self.activeTabID = initial.id
-        loadSavedModel()
+        loadSavedPreferences()
+        installShiftTabMonitor()
         startSidecar()
     }
 
@@ -45,23 +57,69 @@ final class SidecarBridge: ObservableObject {
         tabs.first(where: { $0.id == activeTabID }) ?? tabs[0]
     }
 
-    private func loadSavedModel() {
-        let cfgPath = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".waharness/config.json")
-        if let data = try? Data(contentsOf: cfgPath),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let savedModel = obj["model"] as? String, !savedModel.isEmpty {
-            self.activeModel = savedModel
+    private func loadSavedPreferences() {
+        let defaults = UserDefaults.standard
+        if let m = defaults.string(forKey: "wah_active_model"), !m.isEmpty {
+            self.activeModel = m
+        } else {
+            let cfgPath = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".waharness/config.json")
+            if let data = try? Data(contentsOf: cfgPath),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let savedModel = obj["model"] as? String, !savedModel.isEmpty {
+                self.activeModel = savedModel
+            }
+        }
+        if let h = defaults.string(forKey: "wah_ssh_host"), !h.isEmpty {
+            self.sshHost = h
+        }
+        if defaults.object(forKey: "wah_web_rich_mode") != nil {
+            self.webRichMode = defaults.bool(forKey: "wah_web_rich_mode")
+        }
+        if let wp = defaults.string(forKey: "wah_workspace_path"),
+           !wp.isEmpty,
+           FileManager.default.fileExists(atPath: wp) {
+            self.workspacePath = wp
+        }
+    }
+
+    private func installShiftTabMonitor() {
+        if keyMonitor != nil { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            // keyCode 48 = Tab; Shift+Tab (or Backtab char 25) cycles Build -> Plan -> SSH -> Web
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let isShiftOnly = flags.contains(.shift) && !flags.contains(.command) && !flags.contains(.control) && !flags.contains(.option)
+            if event.keyCode == 48 && isShiftOnly {
+                Task { @MainActor [weak self] in
+                    self?.cycleMode()
+                }
+                return nil
+            }
+            return event
+        }
+    }
+
+    func cycleMode() {
+        mode = mode.next
+        syncUrlBarWithActiveTab()
+    }
+
+    func syncUrlBarWithActiveTab() {
+        if let page = activeTab.currentWebPage {
+            if page.url.hasPrefix("search://") {
+                let decoded = page.url.replacingOccurrences(of: "search://", with: "").removingPercentEncoding ?? ""
+                urlBarText = decoded
+            } else {
+                urlBarText = page.url
+            }
+        } else if mode != .web {
+            // Leave current urlBarText untouched
         }
     }
 
     private func resolveNodeExecutable() -> String? {
-        let candidates = [
-            "/opt/homebrew/bin/node",
-            "/usr/local/bin/node",
-            "/usr/bin/node"
-        ]
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+        for path in ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
+            where FileManager.default.isExecutableFile(atPath: path) {
             return path
         }
         return nil
@@ -99,8 +157,7 @@ final class SidecarBridge: ObservableObject {
         proc.arguments = [scriptPath]
 
         var env = ProcessInfo.processInfo.environment
-        let brewBin = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-        env["PATH"] = brewBin + ":" + (env["PATH"] ?? "")
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
         proc.environment = env
 
         let inPipe = Pipe()
@@ -139,7 +196,7 @@ final class SidecarBridge: ObservableObject {
 
         do {
             try proc.run()
-            statusNote = "Connecting via ~/.waharness/auth_info..."
+            statusNote = "Connecting..."
         } catch {
             statusNote = "Failed to launch sidecar: \(error.localizedDescription)"
         }
@@ -179,7 +236,7 @@ final class SidecarBridge: ObservableObject {
                 self.qrString = nil
                 self.statusNote = nil
             } else if ev.loggedOut == true {
-                self.statusNote = "WhatsApp session logged out. Click Reset Keys to re-pair."
+                self.statusNote = "WhatsApp logged out. Open Settings to reset keys."
             } else if let note = ev.note {
                 self.statusNote = note
             }
@@ -190,6 +247,7 @@ final class SidecarBridge: ObservableObject {
             self.statusNote = "Scan QR in WhatsApp -> Linked Devices"
 
         case "tool":
+            guard inFlight else { return }
             let tab = tabs.first(where: { $0.id == inFlightTabID }) ?? activeTab
             tab.toolCount += 1
             let diffs = (ev.diffPreview ?? []).map { DiffLine(type: $0.type ?? "ctx", text: $0.text ?? "") }
@@ -210,6 +268,7 @@ final class SidecarBridge: ObservableObject {
             }
 
         case "ack":
+            guard inFlight else { return }
             if ev.stage == "working", let sec = ev.elapsed, sec > 0 {
                 self.ackStageText = "✓ Received by T450 · Working (\(sec)s)..."
             } else {
@@ -217,12 +276,14 @@ final class SidecarBridge: ObservableObject {
             }
 
         case "progress":
+            guard inFlight else { return }
             let rec = Double(ev.received ?? 0)
             let tot = Double(max(1, ev.total ?? 1))
             self.progressFraction = min(1.0, max(0.05, rec / tot))
             self.progressLabel = ev.label ?? "Loading..."
 
         case "done":
+            guard inFlight else { return }
             let tab = tabs.first(where: { $0.id == inFlightTabID }) ?? activeTab
             tab.busy = false
             if tab.id != activeTabID { tab.unread = true }
@@ -234,9 +295,10 @@ final class SidecarBridge: ObservableObject {
             if let h = ev.ssh_host, !h.isEmpty { self.sshHost = h }
             if let c = ev.ssh_cwd, !c.isEmpty { self.sshCwd = c }
             if let pageHtml = ev.html, !pageHtml.isEmpty {
+                let finalUrl = ev.url ?? urlBarText
                 let snap = WebPageSnapshot(
-                    url: ev.url ?? "https://duckduckgo.com",
-                    title: ev.title ?? "Web",
+                    url: finalUrl,
+                    title: (ev.title ?? "Web").replacingOccurrences(of: "[Rich] ", with: ""),
                     html: pageHtml
                 )
                 if tab.webHistoryIndex < tab.webHistory.count - 1 {
@@ -246,6 +308,9 @@ final class SidecarBridge: ObservableObject {
                 tab.webHistoryIndex = tab.webHistory.count - 1
                 tab.title = String(snap.title.prefix(26))
                 self.mode = .web
+                if tab.id == activeTabID {
+                    syncUrlBarWithActiveTab()
+                }
             } else {
                 tab.messages.append(ChatMessage(
                     role: .assistant,
@@ -300,25 +365,48 @@ final class SidecarBridge: ObservableObject {
         pipe.fileHandleForWriting.write(payload)
     }
 
+    func navigateBrowserBar(_ customQuery: String? = nil) {
+        let q = (customQuery ?? urlBarText).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        urlBarText = q
+        dispatchPrompt(q, modeOverride: .web)
+    }
+
+    func webGoHome() {
+        mode = .web
+        urlBarText = "https://www.bing.com"
+        dispatchPrompt("https://www.bing.com", modeOverride: .web)
+    }
+
+    func webReload() {
+        if let cur = activeTab.currentWebPage?.url, !cur.isEmpty {
+            if cur.hasPrefix("search://") {
+                let q = cur.replacingOccurrences(of: "search://", with: "").removingPercentEncoding ?? cur
+                dispatchPrompt(q, modeOverride: .web)
+            } else {
+                dispatchPrompt(cur, modeOverride: .web)
+            }
+        } else if !urlBarText.trimmingCharacters(in: .whitespaces).isEmpty {
+            navigateBrowserBar()
+        }
+    }
+
     func sendInput(_ rawText: String) {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        // Local shell shortcut (!cmd)
         if trimmed.hasPrefix("!") && trimmed.count > 1 {
             let cmd = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
             sendJSON(["type": "local_shell", "id": UUID().uuidString, "cmd": cmd, "cwd": workspacePath])
             return
         }
 
-        // /btw side question (works even while a task is in flight!)
         if trimmed.lowercased() == "/btw" || trimmed.lowercased().hasPrefix("/btw ") {
             let q = trimmed.count > 4 ? String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces) : "?"
             sendBtw(q)
             return
         }
 
-        // /host <target>
         if trimmed.lowercased().hasPrefix("/host ") {
             let newHost = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespaces)
             if !newHost.isEmpty {
@@ -329,7 +417,6 @@ final class SidecarBridge: ObservableObject {
             return
         }
 
-        // /ssh [host] <cmd> one-shot
         if trimmed.lowercased().hasPrefix("/ssh ") {
             let rest = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             let parts = rest.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
@@ -354,7 +441,8 @@ final class SidecarBridge: ObservableObject {
         if trimmed.lowercased().hasPrefix("/web ") {
             let q = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             if !q.isEmpty {
-                dispatchPrompt(q, modeOverride: .web)
+                mode = .web
+                navigateBrowserBar(q)
             }
             return
         }
@@ -396,13 +484,13 @@ final class SidecarBridge: ObservableObject {
         let effHost = hostOverride ?? sshHost
         let tab = activeTab
 
-        if tab.title == "New session" {
+        if tab.title == "New session" && effMode != .web {
             tab.title = String(prompt.prefix(28))
         }
 
         var attachDict: [String: String] = [:]
         var attachNames: [String] = []
-        if effMode != .ssh {
+        if effMode != .ssh && effMode != .web {
             for path in pendingAttachments {
                 if let content = try? String(contentsOfFile: path, encoding: .utf8) {
                     let name = URL(fileURLWithPath: path).lastPathComponent
@@ -422,13 +510,17 @@ final class SidecarBridge: ObservableObject {
                 mode: effMode,
                 attachments: attachNames
             ))
+        } else {
+            urlBarText = prompt
         }
 
         let reqId = String(UUID().uuidString.prefix(8)).lowercased()
         tab.busy = true
         self.inFlight = true
         self.inFlightTabID = tab.id
-        self.ackStageText = "Sending over WhatsApp..."
+        self.progressFraction = nil
+        self.progressLabel = ""
+        self.ackStageText = effMode == .web ? "Loading..." : "Sending over WhatsApp..."
 
         var payload: [String: Any] = [
             "type": "prompt",
@@ -461,11 +553,11 @@ final class SidecarBridge: ObservableObject {
         tab.busy = true
         self.inFlight = true
         self.inFlightTabID = tab.id
-        self.ackStageText = "Sending over WhatsApp..."
-        self.progressFraction = 0.15
-        self.progressLabel = payload.action == "submit" ? "Submitting form..." : "Clicking element..."
+        self.progressFraction = nil
+        self.progressLabel = ""
+        self.ackStageText = "Interacting..."
 
-        var msg: [String: Any] = [
+        let msg: [String: Any] = [
             "type": "prompt",
             "id": reqId,
             "prompt": url,
@@ -487,14 +579,36 @@ final class SidecarBridge: ObservableObject {
 
     func cancelActiveTurn() {
         sendJSON(["type": "cancel"])
-        if let tab = tabs.first(where: { $0.id == inFlightTabID }) {
-            tab.busy = false
-        }
+        for t in tabs { t.busy = false }
         inFlight = false
         inFlightTabID = nil
         progressFraction = nil
         progressLabel = ""
         ackStageText = ""
+        objectWillChange.send()
+    }
+
+    /// Called whenever the user closes the window (red X or Cmd+W on last tab):
+    /// stops all remote work/polling immediately so chunks NEVER reload or reopen the window!
+    func abortAllOnWindowClose() {
+        sendJSON(["type": "abort_all"])
+        for t in tabs { t.busy = false }
+        inFlight = false
+        inFlightTabID = nil
+        progressFraction = nil
+        progressLabel = ""
+        ackStageText = ""
+        objectWillChange.send()
+    }
+
+    func resetToFreshMainState() {
+        abortAllOnWindowClose()
+        let fresh = SessionTab()
+        tabs = [fresh]
+        activeTabID = fresh.id
+        urlBarText = ""
+        mode = .build
+        objectWillChange.send()
     }
 
     func resetWorkspaceSession() {
@@ -503,6 +617,7 @@ final class SidecarBridge: ObservableObject {
         activeTab.title = "New session"
         activeTab.modifiedFiles.removeAll()
         activeTab.contextFiles.removeAll()
+        objectWillChange.send()
     }
 
     func clearWhatsAppKeys() {
@@ -513,14 +628,32 @@ final class SidecarBridge: ObservableObject {
         let t = SessionTab()
         tabs.append(t)
         activeTabID = t.id
+        urlBarText = ""
+        objectWillChange.send()
     }
 
     func closeTab(_ id: UUID) {
+        if inFlightTabID == id {
+            cancelActiveTurn()
+        }
         guard tabs.count > 1, let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         tabs.remove(at: idx)
         if activeTabID == id {
             let nextIdx = max(0, min(idx, tabs.count - 1))
             activeTabID = tabs[nextIdx].id
+            syncUrlBarWithActiveTab()
+        }
+        objectWillChange.send()
+    }
+
+    /// Cmd+W handler: closes active tab if 2+ tabs exist; if only 1 tab exists,
+    /// aborts any active stream, resets to fresh main view, and closes the window cleanly!
+    func closeCurrentTabOrWindow() {
+        if tabs.count > 1 {
+            closeTab(activeTabID)
+        } else {
+            resetToFreshMainState()
+            NSApp.keyWindow?.close()
         }
     }
 
@@ -528,6 +661,7 @@ final class SidecarBridge: ObservableObject {
         let tab = activeTab
         if tab.webHistoryIndex > 0 {
             tab.webHistoryIndex -= 1
+            syncUrlBarWithActiveTab()
             objectWillChange.send()
         }
     }
@@ -536,6 +670,7 @@ final class SidecarBridge: ObservableObject {
         let tab = activeTab
         if tab.webHistoryIndex + 1 < tab.webHistory.count {
             tab.webHistoryIndex += 1
+            syncUrlBarWithActiveTab()
             objectWillChange.send()
         }
     }

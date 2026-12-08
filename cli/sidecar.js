@@ -41,8 +41,10 @@ class WaHarnessSidecar {
         this.activeMode = "build";
         this.activeCwd = os.homedir();
         this.pollTimer = null;
+        this.pollCount = 0;
         this.chunkBuffers = new Map();
         this.completedIds = new Set();
+        this.abortedIds = new Set();
         this.shuttingDown = false;
     }
 
@@ -64,12 +66,19 @@ class WaHarnessSidecar {
 
     startPollWatchdog() {
         this.clearPollTimer();
+        this.pollCount = 0;
+        // Wait 28s before polling (Retina Chromium renders take ~8-14s), max 2 polls total (never infinite!)
         this.pollTimer = setInterval(async () => {
             if (!this.activeReq || !this.transport.connected) return;
+            this.pollCount += 1;
+            if (this.pollCount > 2) {
+                this.clearPollTimer();
+                return;
+            }
             try {
                 await this.transport.sendMessage("!WAH_POLL:" + JSON.stringify(this.activeReq));
             } catch (_) {}
-        }, 12000);
+        }, 28000);
     }
 
     clearPollTimer() {
@@ -82,8 +91,9 @@ class WaHarnessSidecar {
     async handleInbound({ text }) {
         if (!text) return;
 
-        // Reassemble chunked packets
+        // Reassemble chunked packets (only if an active non-aborted request is awaiting a response)
         if (text.startsWith("!WAH_CHUNK:")) {
+            if (!this.activeReq) return;
             try {
                 const chunk = JSON.parse(text.substring("!WAH_CHUNK:".length).trim());
                 const key = chunk.id;
@@ -101,12 +111,14 @@ class WaHarnessSidecar {
                     entry.parts[chunk.idx] = chunk.data || "";
                     entry.received++;
                 }
-                emit({
-                    type: "progress",
-                    received: entry.received,
-                    total: entry.total,
-                    label: `Receiving ${entry.received}/${entry.total} chunks`
-                });
+                if (entry.total > 2) {
+                    emit({
+                        type: "progress",
+                        received: entry.received,
+                        total: entry.total,
+                        label: `Receiving (${entry.received}/${entry.total})`
+                    });
+                }
                 if (entry.received >= entry.total) {
                     this.chunkBuffers.delete(key);
                     const full = entry.prefix + entry.parts.join("");
@@ -169,6 +181,8 @@ class WaHarnessSidecar {
         if (text.startsWith("!WAH_ACK:")) {
             try {
                 const ack = JSON.parse(text.substring("!WAH_ACK:".length).trim());
+                if (ack.id && this.abortedIds.has(ack.id)) return;
+                if (!this.activeReq || (ack.id && ack.id !== this.activeReq.id)) return;
                 emit({
                     type: "ack",
                     id: ack.id || "",
@@ -184,7 +198,7 @@ class WaHarnessSidecar {
         if (text.startsWith("!WAH_DONE:")) {
             try {
                 const data = JSON.parse(text.substring("!WAH_DONE:".length).trim());
-                if (data.id && this.completedIds.has(data.id)) return;
+                if (data.id && (this.completedIds.has(data.id) || this.abortedIds.has(data.id))) return;
                 if (data.id) this.completedIds.add(data.id);
 
                 if (data.btw) {
@@ -232,6 +246,18 @@ class WaHarnessSidecar {
     async handleCommand(msg) {
         const type = msg.type;
         if (type === "prompt") {
+            // If an earlier request was still in flight, abort it cleanly before starting the new one
+            if (this.activeReq && this.activeReq.id) {
+                const oldId = this.activeReq.id;
+                this.abortedIds.add(oldId);
+                this.chunkBuffers.clear();
+                this.clearPollTimer();
+                if (this.transport.connected) {
+                    try {
+                        await this.transport.sendMessage("!WAH_CMD:" + JSON.stringify({ cmd: "abort", target_id: oldId, cwd: this.activeCwd }));
+                    } catch (_) {}
+                }
+            }
             const reqId = msg.id || Math.random().toString(36).substring(2, 10);
             const mode = msg.mode || "build";
             const cwd = msg.cwd || os.homedir();
@@ -336,12 +362,21 @@ class WaHarnessSidecar {
             return;
         }
 
-        if (type === "cancel") {
+        if (type === "cancel" || type === "abort_all") {
+            const targetId = (this.activeReq && this.activeReq.id) || msg.id || "";
+            if (targetId) this.abortedIds.add(targetId);
+            this.chunkBuffers.clear();
             this.clearPollTimer();
             this.activeReq = null;
-            if (this.activeMode === "ssh" && this.transport.connected) {
+            if (this.transport.connected) {
                 try {
-                    await this.transport.sendMessage("!WAH_CMD:" + JSON.stringify({ cmd: "ssh_stop", id: "stop_" + Date.now(), cwd: this.activeCwd }));
+                    await this.transport.sendMessage(
+                        "!WAH_CMD:" + JSON.stringify({
+                            cmd: "abort",
+                            target_id: type === "abort_all" ? "" : targetId,
+                            cwd: this.activeCwd
+                        })
+                    );
                 } catch (_) {}
             }
         }
@@ -390,18 +425,20 @@ class WaHarnessSidecar {
         this.transport.on("message", (msg) => this.handleInbound(msg));
 
         this.transport.on("file_start", ({ caption }) => {
-            let kb = "";
             try {
                 const meta = JSON.parse(caption.substring("!WAH_FILE:".length).trim());
-                if (meta.bytes) kb = ` (${Math.max(1, Math.round(meta.bytes / 1024))} KB)`;
+                if (meta.id && (this.abortedIds.has(meta.id) || this.completedIds.has(meta.id))) return;
+                if (!this.activeReq) return;
+                const kb = meta.bytes ? ` (${Math.max(1, Math.round(meta.bytes / 1024))} KB)` : "";
+                emit({ type: "progress", received: 1, total: 2, label: `Loading${kb}...` });
             } catch (_) {}
-            emit({ type: "progress", received: 1, total: 2, label: `Downloading page${kb}...` });
         });
 
         this.transport.on("file", ({ caption, buffer }) => {
             try {
                 const meta = JSON.parse(caption.substring("!WAH_FILE:".length).trim());
-                if (meta.id && this.completedIds.has(meta.id)) return;
+                if (meta.id && (this.completedIds.has(meta.id) || this.abortedIds.has(meta.id))) return;
+                if (!this.activeReq) return;
                 if (meta.id) this.completedIds.add(meta.id);
                 if (this.activeReq && meta.id === this.activeReq.id) {
                     this.clearPollTimer();

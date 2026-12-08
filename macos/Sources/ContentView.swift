@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var btwPromptActive: Bool = false
     @State private var btwText: String = ""
     @State private var isDropTargeted: Bool = false
+    @FocusState private var urlFieldFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -19,15 +20,20 @@ struct ContentView: View {
 
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    chatArea
-                    composerArea
+                    if bridge.mode == .web {
+                        browserView
+                        webBottomModeBar
+                    } else {
+                        chatArea
+                        composerArea
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if bridge.showSidebar {
+                if bridge.showSidebar && bridge.mode != .web {
                     Divider().background(OpenCodeTheme.borderSubtle)
                     sidebarArea
-                        .frame(width: 260)
+                        .frame(width: 255)
                 }
             }
             Divider().background(OpenCodeTheme.borderSubtle)
@@ -35,6 +41,10 @@ struct ContentView: View {
         }
         .background(OpenCodeTheme.bgBase)
         .foregroundColor(OpenCodeTheme.text)
+        .onDisappear {
+            // Closing the window immediately aborts any running stream/poll so chunks never reload or reopen!
+            bridge.abortAllOnWindowClose()
+        }
         .sheet(isPresented: Binding(
             get: { bridge.qrString != nil },
             set: { if !$0 { bridge.qrString = nil } }
@@ -42,6 +52,9 @@ struct ContentView: View {
             if let qr = bridge.qrString {
                 QRPairingSheet(qrString: qr)
             }
+        }
+        .sheet(isPresented: $bridge.showSettingsSheet) {
+            SettingsSheetView(bridge: bridge)
         }
         .alert("Custom SSH Host", isPresented: $customHostPrompt) {
             TextField("user@host[:port]", text: $customHostInput)
@@ -82,6 +95,7 @@ struct ContentView: View {
                             onSelect: {
                                 bridge.activeTabID = tab.id
                                 tab.unread = false
+                                bridge.syncUrlBarWithActiveTab()
                             },
                             onClose: { bridge.closeTab(tab.id) }
                         )
@@ -91,10 +105,10 @@ struct ContentView: View {
                         Image(systemName: "plus")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(OpenCodeTheme.textMuted)
-                            .frame(width: 28, height: 32)
+                            .frame(width: 28, height: 34)
                     }
                     .buttonStyle(.plain)
-                    .help("New Session Tab (Cmd+T)")
+                    .help("New Tab (Cmd+N / Cmd+T)")
                 }
             }
 
@@ -112,7 +126,7 @@ struct ContentView: View {
                     Circle()
                         .fill(bridge.connected ? OpenCodeTheme.success : OpenCodeTheme.warning)
                         .frame(width: 7, height: 7)
-                    Text(bridge.connected ? "zero-rate tunnel" : "connecting...")
+                    Text(bridge.connected ? "connected" : "connecting...")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(OpenCodeTheme.textMuted)
                 }
@@ -129,13 +143,23 @@ struct ContentView: View {
                 .buttonStyle(.plain)
                 .help("Ask an isolated side-question mid-task")
 
-                Button(action: { bridge.showSidebar.toggle() }) {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 12))
-                        .foregroundColor(bridge.showSidebar ? OpenCodeTheme.primary : OpenCodeTheme.textMuted)
+                if bridge.mode != .web {
+                    Button(action: { bridge.showSidebar.toggle() }) {
+                        Image(systemName: "sidebar.right")
+                            .font(.system(size: 12))
+                            .foregroundColor(bridge.showSidebar ? OpenCodeTheme.primary : OpenCodeTheme.textMuted)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Toggle Sidebar (Cmd+B)")
+                }
+
+                Button(action: { bridge.showSettingsSheet = true }) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(OpenCodeTheme.textMuted)
                 }
                 .buttonStyle(.plain)
-                .help("Toggle Sidebar (Cmd+B)")
+                .help("Settings (Cmd+,)")
             }
             .padding(.trailing, 12)
         }
@@ -143,159 +167,224 @@ struct ContentView: View {
         .background(OpenCodeTheme.bgRaised)
     }
 
-    // MARK: - Chat / Web Stream
-    private var chatArea: some View {
-        Group {
-            if bridge.mode == .web {
-                VStack(spacing: 0) {
-                    // Compact Browser Navigation Bar
-                    HStack(spacing: 8) {
-                        Button(action: { bridge.webBack() }) {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(bridge.activeTab.webHistoryIndex > 0 ? OpenCodeTheme.text : OpenCodeTheme.textSubtle)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(bridge.activeTab.webHistoryIndex <= 0)
+    // MARK: - Real Browser View (Web Mode)
+    private var browserView: some View {
+        VStack(spacing: 0) {
+            // Browser Navigation & Address Bar (Back, Forward, Home, Editable/Pasteable URL field, Reload/Stop, Rich/Reader toggle)
+            HStack(spacing: 8) {
+                Button(action: { bridge.webBack() }) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(bridge.activeTab.webHistoryIndex > 0 ? OpenCodeTheme.text : OpenCodeTheme.textSubtle)
+                        .frame(width: 24, height: 26)
+                }
+                .buttonStyle(.plain)
+                .disabled(bridge.activeTab.webHistoryIndex <= 0)
+                .help("Back")
 
-                        Button(action: { bridge.webForward() }) {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(bridge.activeTab.webHistoryIndex + 1 < bridge.activeTab.webHistory.count ? OpenCodeTheme.text : OpenCodeTheme.textSubtle)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(bridge.activeTab.webHistoryIndex + 1 >= bridge.activeTab.webHistory.count)
+                Button(action: { bridge.webForward() }) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(bridge.activeTab.webHistoryIndex + 1 < bridge.activeTab.webHistory.count ? OpenCodeTheme.text : OpenCodeTheme.textSubtle)
+                        .frame(width: 24, height: 26)
+                }
+                .buttonStyle(.plain)
+                .disabled(bridge.activeTab.webHistoryIndex + 1 >= bridge.activeTab.webHistory.count)
+                .help("Forward")
 
-                        Text(bridge.activeTab.currentWebPage?.url ?? "Zero-Rate Web Search · enter query or URL below")
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundColor(OpenCodeTheme.textMuted)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                Button(action: { bridge.webGoHome() }) {
+                    Image(systemName: "house")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(OpenCodeTheme.textMuted)
+                        .frame(width: 24, height: 26)
+                }
+                .buttonStyle(.plain)
+                .help("Home (Search Main Page)")
 
-                        if bridge.activeTab.busy {
-                            ProgressView().scaleEffect(0.55).frame(width: 14, height: 14)
+                // Editable, Pasteable Address & Search Pill
+                HStack(spacing: 6) {
+                    Image(systemName: bridge.urlBarText.hasPrefix("https://") ? "lock.fill" : "magnifyingglass")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(OpenCodeTheme.textSubtle)
+
+                    TextField("Search or enter website address", text: $bridge.urlBarText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundColor(OpenCodeTheme.text)
+                        .focused($urlFieldFocused)
+                        .onSubmit {
+                            urlFieldFocused = false
+                            bridge.navigateBrowserBar()
                         }
 
-                        Button(action: {
-                            bridge.webRichMode.toggle()
-                            if let cur = bridge.activeTab.currentWebPage?.url,
-                               cur.hasPrefix("http://") || cur.hasPrefix("https://") {
-                                bridge.dispatchPrompt(cur, modeOverride: .web)
-                            }
-                        }) {
-                            HStack(spacing: 4) {
-                                Circle()
-                                    .fill(bridge.webRichMode ? OpenCodeTheme.warning : OpenCodeTheme.textSubtle)
-                                    .frame(width: 6, height: 6)
-                                Text(bridge.webRichMode ? "Rich HTML" : "Reader")
-                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(bridge.webRichMode ? OpenCodeTheme.warning : OpenCodeTheme.textMuted)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(bridge.webRichMode ? OpenCodeTheme.warning.opacity(0.15) : OpenCodeTheme.bgRaisedHigh)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4)
-                                    .stroke(bridge.webRichMode ? OpenCodeTheme.warning.opacity(0.6) : OpenCodeTheme.border, lineWidth: 1)
-                            )
-                            .cornerRadius(4)
+                    Button(action: {
+                        if let clip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !clip.isEmpty {
+                            bridge.urlBarText = clip
+                            urlFieldFocused = true
                         }
-                        .buttonStyle(.plain)
-                        .help("Toggle fast Reader mode vs Rich Full HTML+CSS (gzipped over tunnel)")
+                    }) {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(OpenCodeTheme.textSubtle)
                     }
-                    .padding(.horizontal, 14)
-                    .frame(height: 30)
-                    .background(OpenCodeTheme.bgRaised)
+                    .buttonStyle(.plain)
+                    .help("Paste URL from clipboard (Cmd+V also works)")
 
-                    Divider().background(OpenCodeTheme.borderSubtle)
-
-                    if let frac = bridge.progressFraction {
-                        VStack(spacing: 2) {
-                            ProgressView(value: frac, total: 1.0)
-                                .progressViewStyle(.linear)
-                                .tint(OpenCodeTheme.warning)
-                            if !bridge.progressLabel.isEmpty {
-                                HStack {
-                                    Text(bridge.progressLabel)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundColor(OpenCodeTheme.textMuted)
-                                    Spacer()
-                                    Text("\(Int(frac * 100))%")
-                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                        .foregroundColor(OpenCodeTheme.warning)
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.bottom, 3)
-                            }
-                        }
-                        .background(OpenCodeTheme.bgRaised)
-                    } else if bridge.activeTab.busy {
-                        ProgressView()
-                            .progressViewStyle(.linear)
-                            .tint(OpenCodeTheme.primary)
-                            .background(OpenCodeTheme.bgRaised)
-                    }
-
-                    if let page = bridge.activeTab.currentWebPage {
-                        WebEngineView(
-                            html: page.html,
-                            baseURLString: page.url,
-                            onNavigate: { clickedUrl in
-                                bridge.dispatchPrompt(clickedUrl, modeOverride: .web)
-                            },
-                            onInteract: { interactPayload in
-                                bridge.interactWebElement(url: page.url, payload: interactPayload)
-                            }
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        VStack(spacing: 12) {
-                            Spacer()
-                            Image(systemName: "globe")
-                                .font(.system(size: 32))
-                                .foregroundColor(OpenCodeTheme.warning)
-                            Text("Zero-Rate Web Engine (Agent-less)")
-                                .font(.system(size: 16, weight: .bold, design: .monospaced))
-                                .foregroundColor(OpenCodeTheme.text)
-                            Text("Search DuckDuckGo or open any URL via your T450's home Wi-Fi.\nZero LLM cost · Click any link to browse.")
-                                .font(.system(size: 12, design: .monospaced))
+                    if bridge.activeTab.busy {
+                        Button(action: { bridge.cancelActiveTurn() }) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10.5, weight: .bold))
                                 .foregroundColor(OpenCodeTheme.textMuted)
-                                .multilineTextAlignment(.center)
-                            Spacer()
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .buttonStyle(.plain)
+                        .help("Stop loading")
+                    } else if !bridge.urlBarText.isEmpty || bridge.activeTab.currentWebPage != nil {
+                        Button(action: { bridge.webReload() }) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(OpenCodeTheme.textMuted)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Reload")
                     }
                 }
-            } else if bridge.activeTab.messages.isEmpty && !bridge.activeTab.busy {
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(OpenCodeTheme.bgRaisedHigh)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(urlFieldFocused ? OpenCodeTheme.warning.opacity(0.75) : OpenCodeTheme.border, lineWidth: 1)
+                )
+                .cornerRadius(6)
+
+                // Persistent Rich HTML / Reader Toggle
+                Button(action: {
+                    bridge.webRichMode.toggle()
+                    if bridge.activeTab.currentWebPage != nil {
+                        bridge.webReload()
+                    }
+                }) {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(bridge.webRichMode ? OpenCodeTheme.warning : OpenCodeTheme.textSubtle)
+                            .frame(width: 6, height: 6)
+                        Text(bridge.webRichMode ? "Rich HTML" : "Reader")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(bridge.webRichMode ? OpenCodeTheme.warning : OpenCodeTheme.textMuted)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(bridge.webRichMode ? OpenCodeTheme.warning.opacity(0.14) : OpenCodeTheme.bgRaisedHigh)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5)
+                            .stroke(bridge.webRichMode ? OpenCodeTheme.warning.opacity(0.6) : OpenCodeTheme.border, lineWidth: 1)
+                    )
+                    .cornerRadius(5)
+                }
+                .buttonStyle(.plain)
+                .help("Toggle Rich HTML vs Reader (remembered automatically)")
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 40)
+            .background(OpenCodeTheme.bgRaised)
+
+            Divider().background(OpenCodeTheme.borderSubtle)
+
+            // Subtle progress bar ONLY when actively downloading a page
+            if bridge.activeTab.busy {
+                if let frac = bridge.progressFraction {
+                    ProgressView(value: frac, total: 1.0)
+                        .progressViewStyle(.linear)
+                        .tint(OpenCodeTheme.warning)
+                        .frame(height: 2)
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                        .tint(OpenCodeTheme.warning)
+                        .frame(height: 2)
+                }
+            }
+
+            if let page = bridge.activeTab.currentWebPage {
+                WebEngineView(
+                    html: page.html,
+                    baseURLString: page.url,
+                    onNavigate: { clickedUrl in
+                        bridge.navigateBrowserBar(clickedUrl)
+                    },
+                    onInteract: { interactPayload in
+                        bridge.interactWebElement(url: page.url, payload: interactPayload)
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                // Clean browser start canvas (no chat mode buttons!)
                 VStack(spacing: 14) {
                     Spacer()
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundColor(OpenCodeTheme.textSubtle)
+                        TextField("Search the web or paste a URL", text: $bridge.urlBarText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 14, design: .monospaced))
+                            .foregroundColor(OpenCodeTheme.text)
+                            .onSubmit { bridge.navigateBrowserBar() }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: 480)
+                    .background(OpenCodeTheme.bgRaised)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(OpenCodeTheme.border, lineWidth: 1))
+                    .cornerRadius(8)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(OpenCodeTheme.bgBase)
+            }
+        }
+    }
+
+    private var webBottomModeBar: some View {
+        HStack(spacing: 10) {
+            modeMenuButton
+            if bridge.activeTab.busy && !bridge.ackStageText.isEmpty {
+                Text("·").foregroundColor(OpenCodeTheme.textSubtle)
+                Text(bridge.ackStageText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(OpenCodeTheme.textMuted)
+            }
+            Spacer()
+            Button(action: { bridge.cycleMode() }) {
+                Text("⇧Tab cycle mode")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(OpenCodeTheme.textSubtle)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 28)
+        .background(OpenCodeTheme.bgRaised)
+    }
+
+    // MARK: - Chat Stream (Build / Plan / SSH)
+    private var chatArea: some View {
+        Group {
+            if bridge.activeTab.messages.isEmpty && !bridge.activeTab.busy {
+                VStack(spacing: 12) {
+                    Spacer()
                     Text("WAHARNESS")
-                        .font(.system(size: 32, weight: .bold, design: .monospaced))
+                        .font(.system(size: 30, weight: .bold, design: .monospaced))
                         .tracking(6)
                         .foregroundColor(OpenCodeTheme.text)
-                    Text("Native SwiftUI · Zero-Rate WhatsApp Tunnel · Build · Plan · SSH")
+                    Text(bridge.mode == .ssh
+                         ? "Tunnel SSH · \(bridge.sshHost) (\(bridge.sshCwd.isEmpty ? "~" : bridge.sshCwd))"
+                         : "\(bridge.mode.label) Mode · \(bridge.activeModel)")
                         .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(OpenCodeTheme.textMuted)
-                    HStack(spacing: 10) {
-                        ForEach(AppMode.allCases) { m in
-                            Button(action: { bridge.mode = m }) {
-                                Text(m == .ssh ? "SSH [\(bridge.sshHost)]" : m.label)
-                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(bridge.mode == m ? OpenCodeTheme.bgBase : m.accentColor)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(bridge.mode == m ? m.accentColor : OpenCodeTheme.bgRaised)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .stroke(m.accentColor.opacity(0.45), lineWidth: 1)
-                                    )
-                                    .cornerRadius(6)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.top, 4)
+                        .foregroundColor(bridge.mode.accentColor)
+                    Text("Press ⇧Tab to cycle Build · Plan · SSH · Web")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(OpenCodeTheme.textSubtle)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -349,7 +438,31 @@ struct ContentView: View {
         .background(OpenCodeTheme.bgBase)
     }
 
-    // MARK: - Composer Card (OpenCode Raised Dark + Mode Border)
+    private var modeMenuButton: some View {
+        Menu {
+            ForEach(AppMode.allCases) { m in
+                Button(action: {
+                    bridge.mode = m
+                    bridge.syncUrlBarWithActiveTab()
+                }) {
+                    Label(m.label, systemImage: m == bridge.mode ? "checkmark" : "circle")
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(bridge.mode.accentColor)
+                    .frame(width: 7, height: 7)
+                Text(bridge.mode == .ssh ? "SSH [\(bridge.sshHost)]" : bridge.mode.label)
+                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(bridge.mode.accentColor)
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    // MARK: - Composer Card (Build / Plan / SSH)
     private var composerArea: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !bridge.pendingAttachments.isEmpty {
@@ -381,11 +494,9 @@ struct ContentView: View {
 
             HStack(alignment: .center, spacing: 8) {
                 TextField(
-                    bridge.mode == .web
-                        ? "Search the web or enter a URL (e.g. swiftui docs or example.com)..."
-                        : (bridge.mode == .ssh
-                            ? "Run command on \(bridge.sshHost) (\(bridge.sshCwd.isEmpty ? "~" : bridge.sshCwd))..."
-                            : "Ask anything... (/btw, /ssh, /web, !local, or drop files)"),
+                    bridge.mode == .ssh
+                        ? "Run command on \(bridge.sshHost) (\(bridge.sshCwd.isEmpty ? "~" : bridge.sshCwd))..."
+                        : "Ask anything... (/btw, /ssh, /web, !local, or drop files)",
                     text: $inputText
                 )
                 .textFieldStyle(.plain)
@@ -406,37 +517,13 @@ struct ContentView: View {
                 .disabled(inputText.trimmingCharacters(in: .whitespaces).isEmpty)
             }
 
-            // Bottom Meta Bar inside Composer (Mode + Model OR SSH Host)
             HStack(spacing: 10) {
-                // Clickable Mode Switcher
-                Menu {
-                    ForEach(AppMode.allCases) { m in
-                        Button(action: { bridge.mode = m }) {
-                            Label(m.label, systemImage: m == bridge.mode ? "checkmark" : "circle")
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(bridge.mode.accentColor)
-                            .frame(width: 7, height: 7)
-                        Text(bridge.mode == .ssh ? "SSH [\(bridge.sshHost)]" : bridge.mode.label)
-                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(bridge.mode.accentColor)
-                    }
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
+                modeMenuButton
 
                 Text("·")
                     .foregroundColor(OpenCodeTheme.textSubtle)
 
-                if bridge.mode == .web {
-                    Text("Agent-less Web Engine · T450 Home Wi-Fi")
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundColor(OpenCodeTheme.textMuted)
-                } else if bridge.mode == .ssh {
-                    // SSH Host selector (hides LLM model name!)
+                if bridge.mode == .ssh {
                     Menu {
                         ForEach(SSH_HOST_PRESETS, id: \.id) { preset in
                             Button(action: {
@@ -459,7 +546,6 @@ struct ContentView: View {
                     .menuStyle(.borderlessButton)
                     .fixedSize()
                 } else {
-                    // Model selector
                     Menu {
                         ForEach(MODEL_CATALOG) { opt in
                             Button(action: { bridge.activeModel = opt.id }) {
@@ -477,8 +563,8 @@ struct ContentView: View {
 
                 Spacer()
 
-                Button(action: { bridge.mode = bridge.mode.next }) {
-                    Text("cycle mode")
+                Button(action: { bridge.cycleMode() }) {
+                    Text("⇧Tab cycle mode")
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundColor(OpenCodeTheme.textSubtle)
                 }
@@ -511,7 +597,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Right Sidebar
+    // MARK: - Right Sidebar (Clean — Settings moved to SettingsSheet!)
     private var sidebarArea: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -593,9 +679,9 @@ struct ContentView: View {
                         .foregroundColor(OpenCodeTheme.textMuted)
                         .buttonStyle(.plain)
 
-                    Button("Reset WhatsApp Keys") { bridge.clearWhatsAppKeys() }
+                    Button("Settings...") { bridge.showSettingsSheet = true }
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(OpenCodeTheme.error)
+                        .foregroundColor(OpenCodeTheme.primary)
                         .buttonStyle(.plain)
                 }
             }
@@ -611,12 +697,12 @@ struct ContentView: View {
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(OpenCodeTheme.textMuted)
             Spacer()
-            Text("WaHarness Native · sidecar v\(bridge.sidecarVersion.isEmpty ? "1.2.9" : bridge.sidecarVersion)")
+            Text("WaHarness Native · v1.3.4")
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(OpenCodeTheme.textSubtle)
         }
         .padding(.horizontal, 14)
-        .frame(height: 24)
+        .frame(height: 22)
         .background(OpenCodeTheme.bgBase)
     }
 
@@ -624,6 +710,111 @@ struct ContentView: View {
         let text = inputText
         inputText = ""
         bridge.sendInput(text)
+    }
+}
+
+// MARK: - Settings Sheet
+
+private struct SettingsSheetView: View {
+    @ObservedObject var bridge: SidecarBridge
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmResetKeys = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Text("WaHarness Settings")
+                    .font(.system(size: 16, weight: .bold, design: .monospaced))
+                    .foregroundColor(OpenCodeTheme.text)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundColor(OpenCodeTheme.primary)
+                    .buttonStyle(.plain)
+            }
+
+            Divider().background(OpenCodeTheme.borderSubtle)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("DEFAULT LLM MODEL")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(OpenCodeTheme.textSubtle)
+                Picker("Model", selection: $bridge.activeModel) {
+                    ForEach(MODEL_CATALOG) { opt in
+                        Text("\(opt.label) (\(opt.provider))").tag(opt.id)
+                    }
+                }
+                .labelsHidden()
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("DEFAULT SSH HOST")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(OpenCodeTheme.textSubtle)
+                TextField("t450 | t470 | mac | user@host", text: $bridge.sshHost)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("WEB BROWSER RENDERING")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(OpenCodeTheme.textSubtle)
+                Toggle("Use Rich HTML (Retina 2x Interactive Browser) by default", isOn: $bridge.webRichMode)
+                    .font(.system(size: 12, design: .monospaced))
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("WORKSPACE FOLDER")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(OpenCodeTheme.textSubtle)
+                HStack {
+                    Text(bridge.workspacePath)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(OpenCodeTheme.textMuted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Button("Choose...") { bridge.chooseWorkspaceFolder() }
+                        .font(.system(size: 11.5, design: .monospaced))
+                }
+            }
+
+            Divider().background(OpenCodeTheme.borderSubtle)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("WHATSAPP TUNNEL CREDENTIALS")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(OpenCodeTheme.textSubtle)
+                Text("Status: \(bridge.connected ? "Connected (\(bridge.targetJid))" : "Disconnected") · ~/.waharness/auth_info")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundColor(OpenCodeTheme.textMuted)
+
+                if confirmResetKeys {
+                    HStack(spacing: 12) {
+                        Button("Confirm Wipe & Re-Pair QR") {
+                            confirmResetKeys = false
+                            dismiss()
+                            bridge.clearWhatsAppKeys()
+                        }
+                        .foregroundColor(OpenCodeTheme.error)
+                        Button("Cancel") { confirmResetKeys = false }
+                    }
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                } else {
+                    Button("Reset WhatsApp Pairing Keys...") {
+                        confirmResetKeys = true
+                    }
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundColor(OpenCodeTheme.error)
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 460)
+        .background(OpenCodeTheme.bgRaised)
+        .preferredColorScheme(.dark)
     }
 }
 
@@ -683,7 +874,6 @@ private struct MessageRowView: View {
     var body: some View {
         switch message.role {
         case .user:
-            // OpenCode UserMessage Card: bgRaised (#141414) + 3pt left mode accent bar
             HStack(alignment: .top, spacing: 0) {
                 Rectangle()
                     .fill(message.mode.accentColor)
