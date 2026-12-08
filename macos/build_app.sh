@@ -50,9 +50,9 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key>
     <string>lat.raudel.waharness</string>
     <key>CFBundleVersion</key>
-    <string>1.3.4</string>
+    <string>1.3.5</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.3.4</string>
+    <string>1.3.5</string>
     <key>CFBundleExecutable</key>
     <string>WaHarnessApp</string>
     <key>CFBundlePackageType</key>

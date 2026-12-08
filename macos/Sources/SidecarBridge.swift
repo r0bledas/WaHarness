@@ -34,6 +34,7 @@ final class SidecarBridge: ObservableObject {
     @Published var progressFraction: Double? = nil
     @Published var progressLabel: String = ""
     @Published var ackStageText: String = ""
+    @Published var webOverlayToast: String? = nil
 
     private var process: Process?
     private var stdinPipe: Pipe?
@@ -322,20 +323,28 @@ final class SidecarBridge: ObservableObject {
             }
 
         case "btw_done":
+            let ans = ev.text ?? "(Done)"
             activeTab.messages.append(ChatMessage(
                 role: .btw,
-                text: ev.text ?? "(Done)",
+                text: ans,
                 model: "btw",
                 duration: ev.dur ?? 0
             ))
+            if self.mode == .web {
+                self.webOverlayToast = String(format: "/btw (%.1fs)\n%@", ev.dur ?? 0, ans)
+            }
 
         case "local_shell_done":
             let combined = [ev.out, ev.err].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
             let header = "$ \(ev.cmd ?? "") (exit \(ev.code ?? 0), \(String(format: "%.2f", ev.dur ?? 0))s)"
+            let outText = combined.isEmpty ? header : "\(header)\n\(combined)"
             activeTab.messages.append(ChatMessage(
                 role: .system,
-                text: combined.isEmpty ? header : "\(header)\n\(combined)"
+                text: outText
             ))
+            if self.mode == .web {
+                self.webOverlayToast = outText
+            }
 
         case "error":
             if let tab = tabs.first(where: { $0.id == inFlightTabID }) {
@@ -368,6 +377,12 @@ final class SidecarBridge: ObservableObject {
     func navigateBrowserBar(_ customQuery: String? = nil) {
         let q = (customQuery ?? urlBarText).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
+        if q.hasPrefix("/") || q.hasPrefix("!") {
+            syncUrlBarWithActiveTab()
+            if activeTab.currentWebPage == nil { urlBarText = "" }
+            sendInput(q)
+            return
+        }
         urlBarText = q
         dispatchPrompt(q, modeOverride: .web)
     }
@@ -452,13 +467,44 @@ final class SidecarBridge: ObservableObject {
             return
         }
 
+        if trimmed.lowercased() == "/build" {
+            mode = .build
+            return
+        }
+
+        if trimmed.lowercased().hasPrefix("/build ") {
+            let p = String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+            mode = .build
+            if !p.isEmpty { dispatchPrompt(p, modeOverride: .build) }
+            return
+        }
+
+        if trimmed.lowercased() == "/plan" {
+            mode = .plan
+            return
+        }
+
+        if trimmed.lowercased().hasPrefix("/plan ") {
+            let p = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+            mode = .plan
+            if !p.isEmpty { dispatchPrompt(p, modeOverride: .plan) }
+            return
+        }
+
         if trimmed.lowercased() == "/new" {
             resetWorkspaceSession()
             return
         }
 
         if trimmed.lowercased() == "/clear" {
-            activeTab.messages.removeAll()
+            if mode == .web {
+                activeTab.webHistory.removeAll()
+                activeTab.webHistoryIndex = -1
+                urlBarText = ""
+                webOverlayToast = nil
+            } else {
+                activeTab.messages.removeAll()
+            }
             objectWillChange.send()
             return
         }
@@ -470,6 +516,9 @@ final class SidecarBridge: ObservableObject {
         let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         activeTab.messages.append(ChatMessage(role: .user, text: "/btw \(q)", mode: .plan))
+        if mode == .web {
+            webOverlayToast = "Asking /btw: \(q)..."
+        }
         objectWillChange.send()
         sendJSON([
             "type": "btw",
@@ -617,6 +666,7 @@ final class SidecarBridge: ObservableObject {
         activeTab.title = "New session"
         activeTab.modifiedFiles.removeAll()
         activeTab.contextFiles.removeAll()
+        webOverlayToast = nil
         objectWillChange.send()
     }
 

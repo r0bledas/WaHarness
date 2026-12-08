@@ -22,15 +22,14 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                     if bridge.mode == .web {
                         browserView
-                        webBottomModeBar
                     } else {
                         chatArea
-                        composerArea
                     }
+                    composerArea
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if bridge.showSidebar && bridge.mode != .web {
+                if bridge.showSidebar {
                     Divider().background(OpenCodeTheme.borderSubtle)
                     sidebarArea
                         .frame(width: 255)
@@ -143,15 +142,13 @@ struct ContentView: View {
                 .buttonStyle(.plain)
                 .help("Ask an isolated side-question mid-task")
 
-                if bridge.mode != .web {
-                    Button(action: { bridge.showSidebar.toggle() }) {
-                        Image(systemName: "sidebar.right")
-                            .font(.system(size: 12))
-                            .foregroundColor(bridge.showSidebar ? OpenCodeTheme.primary : OpenCodeTheme.textMuted)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Toggle Sidebar (Cmd+B)")
+                Button(action: { bridge.showSidebar.toggle() }) {
+                    Image(systemName: "sidebar.right")
+                        .font(.system(size: 12))
+                        .foregroundColor(bridge.showSidebar ? OpenCodeTheme.primary : OpenCodeTheme.textMuted)
                 }
+                .buttonStyle(.plain)
+                .help("Toggle Sidebar (Cmd+B)")
 
                 Button(action: { bridge.showSettingsSheet = true }) {
                     Image(systemName: "gearshape")
@@ -306,6 +303,31 @@ struct ContentView: View {
                 }
             }
 
+            if let toast = bridge.webOverlayToast {
+                HStack(alignment: .top, spacing: 10) {
+                    Text(toast)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundColor(OpenCodeTheme.text)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button(action: { bridge.webOverlayToast = nil }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(OpenCodeTheme.textMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(OpenCodeTheme.bgRaisedHigh)
+                .overlay(
+                    Rectangle()
+                        .frame(height: 1)
+                        .foregroundColor(OpenCodeTheme.accent.opacity(0.6)),
+                    alignment: .bottom
+                )
+            }
+
             if let page = bridge.activeTab.currentWebPage {
                 WebEngineView(
                     html: page.html,
@@ -319,52 +341,25 @@ struct ContentView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                // Clean browser start canvas (no chat mode buttons!)
-                VStack(spacing: 14) {
+                // Seamless empty state matching Build / Plan / SSH layout!
+                VStack(spacing: 12) {
                     Spacer()
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundColor(OpenCodeTheme.textSubtle)
-                        TextField("Search the web or paste a URL", text: $bridge.urlBarText)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 14, design: .monospaced))
-                            .foregroundColor(OpenCodeTheme.text)
-                            .onSubmit { bridge.navigateBrowserBar() }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: 480)
-                    .background(OpenCodeTheme.bgRaised)
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(OpenCodeTheme.border, lineWidth: 1))
-                    .cornerRadius(8)
+                    Text("WAHARNESS")
+                        .font(.system(size: 30, weight: .bold, design: .monospaced))
+                        .tracking(6)
+                        .foregroundColor(OpenCodeTheme.text)
+                    Text("Web Mode · \(bridge.webRichMode ? "Rich HTML" : "Reader")")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundColor(OpenCodeTheme.warning)
+                    Text("Press ⇧Tab to cycle Build · Plan · SSH · Web")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(OpenCodeTheme.textSubtle)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(OpenCodeTheme.bgBase)
             }
         }
-    }
-
-    private var webBottomModeBar: some View {
-        HStack(spacing: 10) {
-            modeMenuButton
-            if bridge.activeTab.busy && !bridge.ackStageText.isEmpty {
-                Text("·").foregroundColor(OpenCodeTheme.textSubtle)
-                Text(bridge.ackStageText)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundColor(OpenCodeTheme.textMuted)
-            }
-            Spacer()
-            Button(action: { bridge.cycleMode() }) {
-                Text("⇧Tab cycle mode")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundColor(OpenCodeTheme.textSubtle)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 14)
-        .frame(height: 28)
-        .background(OpenCodeTheme.bgRaised)
     }
 
     // MARK: - Chat Stream (Build / Plan / SSH)
@@ -494,9 +489,11 @@ struct ContentView: View {
 
             HStack(alignment: .center, spacing: 8) {
                 TextField(
-                    bridge.mode == .ssh
-                        ? "Run command on \(bridge.sshHost) (\(bridge.sshCwd.isEmpty ? "~" : bridge.sshCwd))..."
-                        : "Ask anything... (/btw, /ssh, /web, !local, or drop files)",
+                    bridge.mode == .web
+                        ? "Search the web, paste a URL, or run /btw..."
+                        : (bridge.mode == .ssh
+                            ? "Run command on \(bridge.sshHost) (\(bridge.sshCwd.isEmpty ? "~" : bridge.sshCwd))..."
+                            : "Ask anything... (/btw, /ssh, /web, !local, or drop files)"),
                     text: $inputText
                 )
                 .textFieldStyle(.plain)
@@ -507,7 +504,7 @@ struct ContentView: View {
                 }
 
                 Button(action: submitInput) {
-                    Image(systemName: bridge.mode == .ssh ? "terminal.fill" : "arrow.up.circle.fill")
+                    Image(systemName: bridge.mode == .web ? "globe" : (bridge.mode == .ssh ? "terminal.fill" : "arrow.up.circle.fill"))
                         .font(.system(size: 18))
                         .foregroundColor(inputText.trimmingCharacters(in: .whitespaces).isEmpty
                                          ? OpenCodeTheme.textSubtle
@@ -523,7 +520,19 @@ struct ContentView: View {
                 Text("·")
                     .foregroundColor(OpenCodeTheme.textSubtle)
 
-                if bridge.mode == .ssh {
+                if bridge.mode == .web {
+                    Button(action: {
+                        bridge.webRichMode.toggle()
+                        if bridge.activeTab.currentWebPage != nil {
+                            bridge.webReload()
+                        }
+                    }) {
+                        Text(bridge.webRichMode ? "Rich HTML · Web Engine" : "Reader · Web Engine")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundColor(OpenCodeTheme.textMuted)
+                    }
+                    .buttonStyle(.plain)
+                } else if bridge.mode == .ssh {
                     Menu {
                         ForEach(SSH_HOST_PRESETS, id: \.id) { preset in
                             Button(action: {
@@ -606,7 +615,9 @@ struct ContentView: View {
                         .font(.system(size: 13, weight: .bold, design: .monospaced))
                         .foregroundColor(OpenCodeTheme.text)
                         .lineLimit(2)
-                    Text(bridge.mode == .ssh ? "SSH · \(bridge.sshHost)" : "\(bridge.activeModel) · \(bridge.mode.label)")
+                    Text(bridge.mode == .web
+                         ? "Web · \(bridge.webRichMode ? "Rich HTML" : "Reader")"
+                         : (bridge.mode == .ssh ? "SSH · \(bridge.sshHost)" : "\(bridge.activeModel) · \(bridge.mode.label)"))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(bridge.mode.accentColor)
                 }
@@ -697,7 +708,7 @@ struct ContentView: View {
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(OpenCodeTheme.textMuted)
             Spacer()
-            Text("WaHarness Native · v1.3.4")
+            Text("WaHarness Native · v1.3.5")
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(OpenCodeTheme.textSubtle)
         }
