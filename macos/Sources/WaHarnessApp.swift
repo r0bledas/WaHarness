@@ -28,7 +28,6 @@ final class WaHarnessAppDelegate: NSObject, NSApplicationDelegate {
                     if tf.isBezeled || tf.isBordered { return }
                     tf.drawsBackground = false
                     tf.backgroundColor = .clear
-                    tf.cell?.drawsBackground = false
                 }
                 editor.drawsBackground = false
                 editor.backgroundColor = .clear
