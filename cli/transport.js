@@ -72,6 +72,7 @@ const INBOUND_PREFIXES = [
     "!WAH_TOOL_REQ:",
     "!WAH_DONE:",
     "!WAH_CHUNK:",
+    "!WAH_ACK:",
     "!CLI_STREAM:",
     "!CLI_TOOL_REQ:",
     "!CLI_DONE:"

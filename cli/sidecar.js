@@ -165,6 +165,21 @@ class WaHarnessSidecar {
             return;
         }
 
+        // Immediate pong-like ACK + heartbeat from T450
+        if (text.startsWith("!WAH_ACK:")) {
+            try {
+                const ack = JSON.parse(text.substring("!WAH_ACK:".length).trim());
+                emit({
+                    type: "ack",
+                    id: ack.id || "",
+                    stage: ack.stage || "received",
+                    elapsed: ack.elapsed || 0,
+                    model: ack.model || ""
+                });
+            } catch (_) {}
+            return;
+        }
+
         // Completed response (normal, SSH, or /btw)
         if (text.startsWith("!WAH_DONE:")) {
             try {

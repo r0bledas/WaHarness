@@ -166,6 +166,8 @@ struct SidecarEvent: Decodable {
     let received: Int?
     let total: Int?
     let label: String?
+    let stage: String?
+    let elapsed: Int?
     let message: String?
     let cmd: String?
     let code: Int?

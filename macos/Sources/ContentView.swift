@@ -313,9 +313,11 @@ struct ContentView: View {
                                     ProgressView()
                                         .scaleEffect(0.65)
                                         .progressViewStyle(.circular)
-                                    Text(bridge.mode == .ssh
-                                         ? "SSH [\(bridge.sshHost)] running..."
-                                         : "Thinking (\(bridge.activeModel))...")
+                                    Text(!bridge.ackStageText.isEmpty
+                                         ? bridge.ackStageText
+                                         : (bridge.mode == .ssh
+                                            ? "SSH [\(bridge.sshHost)] running..."
+                                            : "Thinking (\(bridge.activeModel))..."))
                                         .font(.system(size: 12, design: .monospaced))
                                         .foregroundColor(OpenCodeTheme.textMuted)
                                     Spacer()

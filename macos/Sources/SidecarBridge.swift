@@ -19,6 +19,7 @@ final class SidecarBridge: ObservableObject {
     @Published var webRichMode: Bool = false
     @Published var progressFraction: Double? = nil
     @Published var progressLabel: String = ""
+    @Published var ackStageText: String = ""
     @Published var workspacePath: String = FileManager.default.homeDirectoryForCurrentUser.path
     @Published var pendingAttachments: [String] = []
     @Published var showSidebar: Bool = true
@@ -208,6 +209,13 @@ final class SidecarBridge: ObservableObject {
                 tab.modifiedFiles[detail] = (prev.added + (ev.added ?? 0), prev.removed + (ev.removed ?? 0))
             }
 
+        case "ack":
+            if ev.stage == "working", let sec = ev.elapsed, sec > 0 {
+                self.ackStageText = "✓ Received by T450 · Working (\(sec)s)..."
+            } else {
+                self.ackStageText = "✓ Received by T450 · Inference started..."
+            }
+
         case "progress":
             let rec = Double(ev.received ?? 0)
             let tot = Double(max(1, ev.total ?? 1))
@@ -222,6 +230,7 @@ final class SidecarBridge: ObservableObject {
             self.inFlightTabID = nil
             self.progressFraction = nil
             self.progressLabel = ""
+            self.ackStageText = ""
             if let h = ev.ssh_host, !h.isEmpty { self.sshHost = h }
             if let c = ev.ssh_cwd, !c.isEmpty { self.sshCwd = c }
             if let pageHtml = ev.html, !pageHtml.isEmpty {
@@ -271,6 +280,7 @@ final class SidecarBridge: ObservableObject {
             self.inFlightTabID = nil
             self.progressFraction = nil
             self.progressLabel = ""
+            self.ackStageText = ""
             activeTab.messages.append(ChatMessage(
                 role: .system,
                 text: "Error: \(ev.message ?? "Unknown error")"
@@ -418,6 +428,7 @@ final class SidecarBridge: ObservableObject {
         tab.busy = true
         self.inFlight = true
         self.inFlightTabID = tab.id
+        self.ackStageText = "Sending over WhatsApp..."
 
         var payload: [String: Any] = [
             "type": "prompt",
@@ -450,6 +461,7 @@ final class SidecarBridge: ObservableObject {
         tab.busy = true
         self.inFlight = true
         self.inFlightTabID = tab.id
+        self.ackStageText = "Sending over WhatsApp..."
         self.progressFraction = 0.15
         self.progressLabel = payload.action == "submit" ? "Submitting form..." : "Clicking element..."
 
@@ -482,6 +494,7 @@ final class SidecarBridge: ObservableObject {
         inFlightTabID = nil
         progressFraction = nil
         progressLabel = ""
+        ackStageText = ""
     }
 
     func resetWorkspaceSession() {
