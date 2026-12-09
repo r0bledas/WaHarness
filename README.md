@@ -161,4 +161,4 @@ These are independent products that layer cleanly on top of each other:
 - **[AGY-Portable](https://github.com/r0bledas/AGY-Portable)** — Portable multi-OS AGY CLI runtime & multi-account vault manager.
 - **[WAHA-AGY-Bridge](https://github.com/r0bledas/WAHA-AGY-Bridge)** — Built on top of AGY-Portable; the 24/7 WhatsApp AI bridge, warm worker pool, live 2-bucket quota rotation, Tunnel SSH, and zero-rate Web Engine that powers WaHarness.
 - **[WaHarness](https://github.com/r0bledas/WaHarness)** *(this repo)* — Built on top of WAHA-AGY-Bridge; native macOS SwiftUI app + OpenCode-style terminal TUI client over zero-rated WhatsApp.
-- **WAHA-SSH** *(standalone edition, coming soon)* — A stripped-down, zero-AI Tunnel SSH-over-WhatsApp utility for remote shell access over zero-rated mobile data (full Tunnel SSH remains built into WaHarness & WAHA-AGY-Bridge as-is).
+- **[WAHA-SSH](https://github.com/r0bledas/WAHA-SSH)** *(standalone edition)* — A stripped-down, zero-AI Tunnel SSH-over-WhatsApp utility for remote shell access over zero-rated mobile data (full Tunnel SSH remains built into WaHarness & WAHA-AGY-Bridge as-is).
